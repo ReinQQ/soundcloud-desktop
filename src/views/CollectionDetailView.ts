@@ -89,6 +89,7 @@ export class CollectionDetailView {
     const title = pl.title || 'Untitled Playlist';
     const author = pl.user?.username || 'SoundCloud';
     const cover = getPlaylistCover(pl);
+    const thumbCover = getPlaylistCover(pl, true);
     const tracks: Track[] = (pl.tracks || []).filter(t => t && t.title);
     const count = tracks.length;
 
@@ -162,7 +163,7 @@ export class CollectionDetailView {
           index: idx,
           queue: tracks,
           collectionId: this.playlistId,
-          fallbackCover: cover,
+          fallbackCover: thumbCover,
           fallbackArtist: author,
         })
       );

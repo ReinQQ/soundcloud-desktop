@@ -1,6 +1,33 @@
-import { getSettings, saveSettings, checkUpdate, installUpdate, testProxy, scLogin, scLoginWithToken, scLogout, scGetMe } from '../ipc.ts';
+import {
+  getSettings,
+  saveSettings,
+  checkUpdate,
+  installUpdate,
+  testProxy,
+  scLogin,
+  scLoginWithToken,
+  scLogout,
+  scGetMe,
+  openExternalUrl,
+  onAuthUpdated,
+} from '../ipc.ts';
 import { LikesStore } from '../state/LikesStore.ts';
+import { showToast } from './Toast.ts';
 import type { AppSettings, UpdateCheckResponse, User } from '../types.ts';
+
+const SOUNDCLOUD_HOME_URL = 'https://soundcloud.com';
+const EYE_ICON = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path><circle cx="12" cy="12" r="3"></circle></svg>`;
+const EYE_OFF_ICON = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"></path><line x1="1" y1="1" x2="23" y2="23"></line></svg>`;
+const EXTERNAL_LINK_ICON = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path><polyline points="15 3 21 3 21 9"></polyline><line x1="10" y1="14" x2="21" y2="3"></line></svg>`;
+
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
 
 export class SettingsModal {
   private element: HTMLElement;
@@ -8,6 +35,7 @@ export class SettingsModal {
   private currentUser: User | null = null;
   private isOpen: boolean = false;
   private selectedProtocol: string = 'socks5';
+  private tokenVisible: boolean = false;
   private onSettingsUpdated: (settings: AppSettings) => void;
 
   constructor(onSettingsUpdated: (settings: AppSettings) => void) {
@@ -17,6 +45,17 @@ export class SettingsModal {
 
     this.render();
     this.initGlobalKeys();
+
+    onAuthUpdated(async () => {
+      if (!this.isOpen) return;
+      try {
+        this.settings = await getSettings();
+        this.currentUser = await scGetMe();
+      } catch {
+        this.currentUser = null;
+      }
+      this.render();
+    });
   }
 
   public getElement(): HTMLElement {
@@ -76,12 +115,13 @@ export class SettingsModal {
   private renderAccountSection(): string {
     if (this.currentUser && this.currentUser.username) {
       const avatarUrl = this.currentUser.avatar_url || 'https://a1.sndcdn.com/images/default_avatar_large.png';
+      const username = escapeHtml(this.currentUser.username);
       return `
         <div class="settings-row" style="align-items: center;">
           <div style="display: flex; align-items: center; gap: 12px;">
-            <img src="${avatarUrl}" style="width: 36px; height: 36px; border-radius: 50%; object-fit: cover;" alt="${this.currentUser.username}" />
+            <img src="${avatarUrl}" style="width: 36px; height: 36px; border-radius: 50%; object-fit: cover;" alt="${username}" />
             <div>
-              <div class="settings-label-title">${this.currentUser.username}</div>
+              <div class="settings-label-title">${username}</div>
               <div class="settings-label-desc" style="color: #22c55e;">Connected to SoundCloud</div>
             </div>
           </div>
@@ -91,19 +131,63 @@ export class SettingsModal {
     }
 
     return `
-      <div style="display: flex; flex-direction: column; gap: 10px;">
-        <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
-          <button class="btn-primary" id="modal-btn-signin" style="padding: 0 16px; height: 34px; font-size: 13px; display: inline-flex; align-items: center; gap: 6px;">
-            <svg width="18" height="14" viewBox="0 0 640 512" fill="currentColor">
-              <path d="M639.8 298.6c-1.3 23.1-11.5 44.8-28.4 60.5s-39.2 24.4-62.3 24.1h-218c-4.8 0-9.4-2-12.8-5.4s-5.3-8-5.3-12.8V130.2c-.2-4 .9-8 3.1-11.4s5.3-6.1 9-7.7c0 0 20.1-13.9 62.3-13.9c25.8 0 51.1 6.9 73.3 20.1c17.3 10.2 32.3 23.8 44.1 40.1s20 34.8 24.2 54.4c7.5-2.1 15.3-3.2 23.1-3.2c11.7-.1 23.3 2.2 34.2 6.7S606.8 226.6 615 235s14.6 18.3 18.9 29.3s6.3 22.6 5.9 34.3zm-354-153.5c.1-1 0-2-.3-2.9s-.8-1.8-1.5-2.6s-1.5-1.3-2.4-1.7s-1.9-.6-2.9-.6s-2 .2-2.9 .6s-1.7 1-2.4 1.7s-1.2 1.6-1.5 2.6s-.4 1.9-.3 2.9c-6 78.9-10.6 152.9 0 231.6c.2 1.7 1 3.3 2.3 4.5s3 1.8 4.7 1.8s3.4-.6 4.7-1.8s2.1-2.8 2.3-4.5c11.3-79.4 6.6-152 0-231.6zm-44 27.3c-.2-1.8-1.1-3.5-2.4-4.7s-3.1-1.9-5-1.9s-3.6 .7-5 1.9s-2.2 2.9-2.4 4.7c-7.9 67.9-7.9 136.5 0 204.4c.3 1.8 1.2 3.4 2.5 4.5s3.1 1.8 4.8 1.8s3.5-.6 4.8-1.8s2.2-2.8 2.5-4.5c8.8-67.8 8.8-136.5 .1-204.4zm-44.3-6.9c-.2-1.8-1-3.4-2.3-4.6s-3-1.8-4.8-1.8s-3.5 .7-4.8 1.8s-2.1 2.8-2.3 4.6c-6.7 72-10.2 139.3 0 211.1c0 1.9 .7 3.7 2.1 5s3.1 2.1 5 2.1s3.7-.7 5-2.1s2.1-3.1 2.1-5c10.5-72.8 7.3-138.2 .1-211.1zm-44 20.6c0-1.9-.8-3.8-2.1-5.2s-3.2-2.1-5.2-2.1s-3.8 .8-5.2 2.1s-2.1 3.2-2.1 5.2c-8.1 63.3-8.1 127.5 0 190.8c.2 1.8 1 3.4 2.4 4.6s3.1 1.9 4.8 1.9s3.5-.7 4.8-1.9s2.2-2.8 2.4-4.6c8.8-63.3 8.9-127.5 .3-190.8zM109 233.7c0-1.9-.8-3.8-2.1-5.1s-3.2-2.1-5.1-2.1s-3.8 .8-5.1 2.1s-2.1 3.2-2.1 5.1c-10.5 49.2-5.5 93.9 .4 143.6c.3 1.6 1.1 3.1 2.3 4.2s2.8 1.7 4.5 1.7s3.2-.6 4.5-1.7s2.1-2.5 2.3-4.2c6.6-50.4 11.6-94.1 .4-143.6zm-44.1-7.5c-.2-1.8-1.1-3.5-2.4-4.8s-3.2-1.9-5-1.9s-3.6 .7-5 1.9s-2.2 2.9-2.4 4.8c-9.3 50.2-6.2 94.4 .3 144.5c.7 7.6 13.6 7.5 14.4 0c7.2-50.9 10.5-93.8 .3-144.5zM20.3 250.8c-.2-1.8-1.1-3.5-2.4-4.8s-3.2-1.9-5-1.9s-3.6 .7-5 1.9s-2.3 2.9-2.4 4.8c-8.5 33.7-5.9 63.8 .3 97.6c.6 3.6 5.8 4.6 8 1.9c5.2-6.4 8.7-13.8 10.5-21.9c4.2-18.8 4.2-49 0-77.6z"/>
-            </svg>
-            <span>Sign In</span>
+      <div class="token-guide-box token-guide-compact">
+        <div class="token-guide-header">
+          <div>
+            <div class="token-guide-title">Connect with <code>oauth_token</code> <span class="token-recommended-badge">Recommended</span></div>
+            <div class="settings-label-desc">Sign in via your desktop browser cookie.</div>
+          </div>
+          <button class="btn-secondary token-open-browser-btn" id="setting-btn-open-browser" type="button">
+            ${EXTERNAL_LINK_ICON}
+            <span>Open SoundCloud in Browser</span>
           </button>
-          <span style="font-size: 12px; color: var(--text-tertiary);">Or paste oauth_token:</span>
-          <input type="password" class="settings-input" id="setting-oauth-token-input" placeholder="Paste oauth_token here..." style="flex: 1; min-width: 170px; height: 34px; font-size: 12px;" />
-          <button class="btn-secondary" id="setting-btn-connect-token" style="padding: 0 14px; height: 34px; font-size: 12px; white-space: nowrap;">Connect</button>
         </div>
-        <div id="modal-token-status" style="font-size: 12px; display: none;"></div>
+
+        <ol class="token-steps-list">
+          <li>
+            <span class="token-step-num">1</span>
+            <span>Open <strong>soundcloud.com</strong> in your regular browser (Chrome, Edge, Firefox, etc.) and sign in (Google, Apple, or email).</span>
+          </li>
+          <li>
+            <span class="token-step-num">2</span>
+            <span>Press <kbd>F12</kbd> &rarr; open <strong>Application</strong> (or <strong>Storage</strong> in Firefox) &rarr; <strong>Cookies</strong> &rarr; <code>https://soundcloud.com</code>.</span>
+          </li>
+          <li>
+            <span class="token-step-num">3</span>
+            <span>Copy the value of <code>oauth_token</code>, paste it below, and click <strong>Connect</strong>.</span>
+          </li>
+        </ol>
+
+        <div class="token-input-row">
+          <div class="token-input-wrap">
+            <input
+              type="${this.tokenVisible ? 'text' : 'password'}"
+              class="settings-input token-input-field"
+              id="setting-oauth-token-input"
+              placeholder="Paste oauth_token value..."
+              autocomplete="off"
+              spellcheck="false"
+            />
+            <button
+              type="button"
+              class="token-visibility-btn"
+              id="setting-btn-toggle-token-vis"
+              title="${this.tokenVisible ? 'Hide token' : 'Show token'}"
+            >
+              ${this.tokenVisible ? EYE_OFF_ICON : EYE_ICON}
+            </button>
+          </div>
+          <button class="btn-primary token-connect-btn" id="setting-btn-connect-token" type="button">Connect</button>
+        </div>
+
+        <div id="modal-token-status" class="signin-status" style="display: none;"></div>
+
+        <div class="signin-fallback-inline">
+          <span class="settings-label-desc">SoundCloud and Google OAuth may block embedded WebView2 logins.</span>
+          <button class="btn-secondary signin-fallback-btn-sm" id="modal-btn-signin" type="button">
+            Try Embedded Browser Window (Experimental)
+          </button>
+        </div>
       </div>
     `;
   }
@@ -227,9 +311,31 @@ export class SettingsModal {
     closeBtn?.addEventListener('click', () => this.close());
     cancelBtn?.addEventListener('click', () => this.close());
 
+    const openBrowserBtn = this.element.querySelector('#setting-btn-open-browser');
+    openBrowserBtn?.addEventListener('click', async () => {
+      try {
+        await openExternalUrl(SOUNDCLOUD_HOME_URL);
+      } catch (err: unknown) {
+        const opened = window.open(SOUNDCLOUD_HOME_URL, '_blank', 'noopener,noreferrer');
+        if (!opened && tokenStatus) {
+          tokenStatus.style.display = 'block';
+          tokenStatus.className = 'signin-status signin-status-error';
+          tokenStatus.textContent = `Could not open browser: ${err instanceof Error ? err.message : String(err)}`;
+        }
+      }
+    });
+
     const signInBtn = this.element.querySelector('#modal-btn-signin');
-    signInBtn?.addEventListener('click', () => {
-      scLogin().catch(err => console.error('Sign in error:', err));
+    signInBtn?.addEventListener('click', async () => {
+      try {
+        await scLogin();
+      } catch (err: unknown) {
+        if (tokenStatus) {
+          tokenStatus.style.display = 'block';
+          tokenStatus.className = 'signin-status signin-status-error';
+          tokenStatus.textContent = err instanceof Error ? err.message : String(err);
+        }
+      }
     });
 
     const signOutBtn = this.element.querySelector('#modal-btn-signout');
@@ -244,14 +350,24 @@ export class SettingsModal {
 
     const connectTokenBtn = this.element.querySelector<HTMLButtonElement>('#setting-btn-connect-token');
     const tokenInput = this.element.querySelector<HTMLInputElement>('#setting-oauth-token-input');
+    const toggleVisBtn = this.element.querySelector<HTMLButtonElement>('#setting-btn-toggle-token-vis');
     const tokenStatus = this.element.querySelector<HTMLElement>('#modal-token-status');
 
-    connectTokenBtn?.addEventListener('click', async () => {
+    toggleVisBtn?.addEventListener('click', () => {
+      this.tokenVisible = !this.tokenVisible;
+      if (tokenInput) {
+        tokenInput.type = this.tokenVisible ? 'text' : 'password';
+      }
+      toggleVisBtn.title = this.tokenVisible ? 'Hide token' : 'Show token';
+      toggleVisBtn.innerHTML = this.tokenVisible ? EYE_OFF_ICON : EYE_ICON;
+    });
+
+    const connectToken = async (): Promise<void> => {
       const rawToken = tokenInput?.value.trim() || '';
       if (!rawToken) {
         if (tokenStatus) {
           tokenStatus.style.display = 'block';
-          tokenStatus.style.color = '#ef4444';
+          tokenStatus.className = 'signin-status signin-status-error';
           tokenStatus.textContent = 'Please enter an oauth_token.';
         }
         return;
@@ -259,24 +375,43 @@ export class SettingsModal {
 
       if (tokenStatus) {
         tokenStatus.style.display = 'block';
-        tokenStatus.style.color = '#60a5fa';
+        tokenStatus.className = 'signin-status signin-status-info';
         tokenStatus.textContent = 'Validating token with SoundCloud...';
       }
-      if (connectTokenBtn) connectTokenBtn.disabled = true;
+      if (connectTokenBtn) {
+        connectTokenBtn.disabled = true;
+        connectTokenBtn.textContent = 'Connecting...';
+      }
 
       try {
         const user = await scLoginWithToken(rawToken);
         this.currentUser = user;
+        this.tokenVisible = false;
         this.settings = await getSettings();
+        showToast(`Signed in as ${user.username || 'SoundCloud'}`);
         this.render();
         this.onSettingsUpdated(this.settings);
       } catch (err: unknown) {
         if (tokenStatus) {
           tokenStatus.style.display = 'block';
-          tokenStatus.style.color = '#ef4444';
+          tokenStatus.className = 'signin-status signin-status-error';
           tokenStatus.textContent = err instanceof Error ? err.message : String(err);
         }
-        if (connectTokenBtn) connectTokenBtn.disabled = false;
+        if (connectTokenBtn) {
+          connectTokenBtn.disabled = false;
+          connectTokenBtn.textContent = 'Connect';
+        }
+      }
+    };
+
+    connectTokenBtn?.addEventListener('click', () => {
+      void connectToken();
+    });
+
+    tokenInput?.addEventListener('keydown', (e: KeyboardEvent) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        void connectToken();
       }
     });
 

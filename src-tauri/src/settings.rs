@@ -1,7 +1,13 @@
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 use tauri::{AppHandle, Manager, Runtime};
+
+static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 pub const DISCORD_APP_ID: &str = "1572112482062045194";
 
@@ -67,6 +73,19 @@ pub fn redact_proxy_url(raw: &str) -> String {
             return format!("{user}:***@{host}");
         }
     trimmed.to_string()
+}
+
+pub fn redact_credentials_in_text(text: &str) -> String {
+    static CRED_URL_RE: OnceLock<Option<Regex>> = OnceLock::new();
+    let re = CRED_URL_RE
+        .get_or_init(|| {
+            Regex::new(r"(?i)\b((?:https?|socks(?:4a?|5h?))://[^/\s:@]+):([^@\s/]+)@").ok()
+        })
+        .as_ref();
+    match re {
+        Some(regex) => regex.replace_all(text, "$1:***@").into_owned(),
+        None => text.to_string(),
+    }
 }
 
 pub fn validate_proxy_url(raw: &str) -> Result<url::Url, String> {
@@ -153,14 +172,38 @@ impl AppSettings {
     }
 
     pub fn save_to_path(path: &Path, settings: &AppSettings) -> Result<(), String> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("Failed to create config dir: {e}"))?;
-        }
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent).map_err(|e| format!("Failed to create config dir: {e}"))?;
+
         let mut to_save = settings.clone();
         to_save.discord_app_id = DISCORD_APP_ID.to_string();
         let json = serde_json::to_string_pretty(&to_save)
             .map_err(|e| format!("Failed to serialize settings: {e}"))?;
-        fs::write(path, json).map_err(|e| format!("Failed to write settings to {path:?}: {e}"))?;
+
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("settings.json");
+        let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = parent.join(format!("{file_name}.{}.{seq}.tmp", std::process::id()));
+
+        let write_result = (|| -> std::io::Result<()> {
+            let mut file = fs::File::create(&tmp_path)?;
+            file.write_all(json.as_bytes())?;
+            file.sync_all()?;
+            Ok(())
+        })();
+
+        if let Err(e) = write_result {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("Failed to write temporary settings file: {e}"));
+        }
+
+        if let Err(e) = fs::rename(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("Failed to atomically persist settings to {path:?}: {e}"));
+        }
+
         Ok(())
     }
 
@@ -245,5 +288,29 @@ mod tests {
             redact_proxy_url("http://reinqq:rqqitzzz@64.188.92.231:44333"),
             "http://reinqq:***@64.188.92.231:44333/"
         );
+    }
+
+    #[test]
+    fn test_redact_credentials_in_text() {
+        let raw = "error sending request via proxy socks5h://alice:s3cr3t@10.0.0.1:1080 and http://bob:pw@proxy.local:8080/";
+        let sanitized = redact_credentials_in_text(raw);
+        assert!(!sanitized.contains("s3cr3t"));
+        assert!(!sanitized.contains("bob:pw"));
+        assert!(sanitized.contains("socks5h://alice:***@10.0.0.1:1080"));
+        assert!(sanitized.contains("http://bob:***@proxy.local:8080/"));
+    }
+
+    #[test]
+    fn test_atomic_save_and_load_settings() {
+        let dir = std::env::temp_dir().join(format!("scdesktop_settings_test_{}", std::process::id()));
+        let path = dir.join("settings.json");
+        let s = AppSettings {
+            oauth_token: Some("2-test-token-123".to_string()),
+            ..Default::default()
+        };
+        AppSettings::save_to_path(&path, &s).expect("atomic save should succeed");
+        let loaded = AppSettings::load_from_path(&path);
+        assert_eq!(loaded.oauth_token.as_deref(), Some("2-test-token-123"));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

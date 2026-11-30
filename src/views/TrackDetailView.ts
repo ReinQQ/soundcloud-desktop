@@ -1,5 +1,5 @@
 import { scGetTrackDetail, scGetTrackComments, scPostTrackComment, scGetMe } from '../ipc.ts';
-import { AudioEngine, toHighResArtwork, DEFAULT_COVER_PLACEHOLDER } from '../player/AudioEngine.ts';
+import { AudioEngine, toHighResArtwork, toThumbnailArtwork, DEFAULT_COVER_PLACEHOLDER } from '../player/AudioEngine.ts';
 import { LikesStore } from '../state/LikesStore.ts';
 import { AppNavigator } from '../state/AppNavigator.ts';
 import { showToast } from '../components/Toast.ts';
@@ -25,11 +25,11 @@ function resolveAvatarUrl(url?: string | null): string {
   if (!trimmed || trimmed.includes('default_avatar')) {
     return FALLBACK_AVATAR_SVG;
   }
-  const hiRes = toHighResArtwork(trimmed);
-  if (!hiRes || hiRes === DEFAULT_COVER_PLACEHOLDER) {
+  const thumb = toThumbnailArtwork(trimmed);
+  if (!thumb || thumb === DEFAULT_COVER_PLACEHOLDER) {
     return FALLBACK_AVATAR_SVG;
   }
-  return hiRes;
+  return thumb;
 }
 
 function parseTagList(tagList?: string | null): string[] {

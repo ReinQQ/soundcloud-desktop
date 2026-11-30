@@ -42,6 +42,7 @@
     "allow-sc-toggle-follow",
     "allow-test-proxy",
     "allow-log-frontend-error",
-    "allow-sc-frontend-ready"
+    "allow-sc-frontend-ready",
+    "allow-open-external-url"
   ]
 }

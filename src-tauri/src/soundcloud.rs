@@ -10,6 +10,44 @@ use crate::media_relay::MediaRelay;
 pub const CHROME_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
 const FALLBACK_CLIENT_ID: &str = "glXhJxvYKPM87la70dG2G1bJ03AdA3hN";
 
+const STREAM_CACHE_TTL: Duration = Duration::from_secs(600);
+const STREAM_CACHE_MAX_ENTRIES: usize = 64;
+const NEGATIVE_STREAM_CACHE_TTL: Duration = Duration::from_secs(60);
+const NEGATIVE_STREAM_CACHE_MAX_ENTRIES: usize = 128;
+const RESPONSE_CACHE_TTL: Duration = Duration::from_secs(45);
+const RESPONSE_CACHE_MAX_ENTRIES: usize = 32;
+
+fn insert_bounded_ttl_cache<K, V>(
+    map: &mut HashMap<K, (V, Instant)>,
+    key: K,
+    value: V,
+    ttl: Duration,
+    max_entries: usize,
+) where
+    K: Eq + std::hash::Hash + Clone,
+{
+    if max_entries == 0 {
+        return;
+    }
+    let now = Instant::now();
+    map.retain(|_, (_, ts)| now.saturating_duration_since(*ts) < ttl);
+    if !map.contains_key(&key) {
+        while map.len() >= max_entries {
+            let oldest_key = map
+                .iter()
+                .min_by_key(|(_, (_, ts))| *ts)
+                .map(|(k, _)| k.clone());
+            match oldest_key {
+                Some(k) => {
+                    map.remove(&k);
+                }
+                None => break,
+            }
+        }
+    }
+    map.insert(key, (value, now));
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StreamResolution {
     pub stream_url: String,
@@ -60,8 +98,13 @@ pub fn build_http_client(proxy_enabled: bool, proxy_url: &str) -> Result<reqwest
         };
 
         let proxy_str = target_url.as_str().trim_end_matches('/');
-        let mut proxy = reqwest::Proxy::all(proxy_str)
-            .map_err(|e| format!("Failed to configure proxy with {}: {e}", crate::settings::redact_proxy_url(proxy_str)))?;
+        let mut proxy = reqwest::Proxy::all(proxy_str).map_err(|e| {
+            format!(
+                "Failed to configure proxy with {}: {}",
+                crate::settings::redact_proxy_url(proxy_str),
+                crate::settings::redact_credentials_in_text(&e.to_string())
+            )
+        })?;
 
         if !user.is_empty() || !pass.is_empty() {
             proxy = proxy.basic_auth(user, pass);
@@ -71,7 +114,12 @@ pub fn build_http_client(proxy_enabled: bool, proxy_url: &str) -> Result<reqwest
         log::info!("SoundCloudClient configured with proxy: {}", crate::settings::redact_proxy_url(proxy_str));
     }
 
-    builder.build().map_err(|e| format!("Failed to build reqwest client: {e}"))
+    builder.build().map_err(|e| {
+        format!(
+            "Failed to build reqwest client: {}",
+            crate::settings::redact_credentials_in_text(&e.to_string())
+        )
+    })
 }
 
 fn extract_script_urls(html: &str) -> Vec<String> {
@@ -240,7 +288,10 @@ impl SoundCloudClient {
                     && status == reqwest::StatusCode::PROXY_AUTHENTICATION_REQUIRED {
                         return "Proxy authentication failed (HTTP 407)".to_string();
                     }
-                format!("Failed to connect via proxy: {e}")
+                format!(
+                    "Failed to connect via proxy: {}",
+                    crate::settings::redact_credentials_in_text(&e.to_string())
+                )
             })?;
 
         let status = resp.status();
@@ -349,10 +400,20 @@ impl SoundCloudClient {
             .get("https://soundcloud.com")
             .send()
             .await
-            .map_err(|e| format!("Failed to fetch soundcloud.com: {e}"))?
+            .map_err(|e| {
+                format!(
+                    "Failed to fetch soundcloud.com: {}",
+                    crate::settings::redact_credentials_in_text(&e.to_string())
+                )
+            })?
             .text()
             .await
-            .map_err(|e| format!("Failed to read soundcloud.com html: {e}"))?;
+            .map_err(|e| {
+                format!(
+                    "Failed to read soundcloud.com html: {}",
+                    crate::settings::redact_credentials_in_text(&e.to_string())
+                )
+            })?;
 
         let script_urls = extract_script_urls(&html);
         if script_urls.is_empty() {
@@ -621,7 +682,10 @@ impl SoundCloudClient {
                 }
                 Err(e) => {
                     if attempt == 1 {
-                        return Err(format!("SoundCloud API network error: {e}"));
+                        return Err(format!(
+                            "SoundCloud API network error: {}",
+                            crate::settings::redact_credentials_in_text(&e.to_string())
+                        ));
                     }
                 }
             }
@@ -634,7 +698,7 @@ impl SoundCloudClient {
         let cache_key = format!("discover:{}", oauth_token.unwrap_or("guest"));
         if let Ok(guard) = self.response_cache.read()
             && let Some((val, timestamp)) = guard.get(&cache_key)
-                && timestamp.elapsed() < Duration::from_secs(45) {
+                && timestamp.elapsed() < RESPONSE_CACHE_TTL {
                     return Ok(val.clone());
                 }
 
@@ -733,7 +797,13 @@ impl SoundCloudClient {
             }
 
             if let Ok(mut guard) = self.response_cache.write() {
-                guard.insert(cache_key, (json.clone(), Instant::now()));
+                insert_bounded_ttl_cache(
+                    &mut guard,
+                    cache_key,
+                    json.clone(),
+                    RESPONSE_CACHE_TTL,
+                    RESPONSE_CACHE_MAX_ENTRIES,
+                );
             }
             return Ok(json);
         }
@@ -760,7 +830,13 @@ impl SoundCloudClient {
         }
 
         if let Ok(mut guard) = self.response_cache.write() {
-            guard.insert(cache_key, (fallback_json.clone(), Instant::now()));
+            insert_bounded_ttl_cache(
+                &mut guard,
+                cache_key,
+                fallback_json.clone(),
+                RESPONSE_CACHE_TTL,
+                RESPONSE_CACHE_MAX_ENTRIES,
+            );
         }
 
         Ok(fallback_json)
@@ -770,7 +846,7 @@ impl SoundCloudClient {
         let cache_key = format!("stream:{oauth_token}");
         if let Ok(guard) = self.response_cache.read()
             && let Some((val, timestamp)) = guard.get(&cache_key)
-                && timestamp.elapsed() < Duration::from_secs(45) {
+                && timestamp.elapsed() < RESPONSE_CACHE_TTL {
                     return Ok(val.clone());
                 }
 
@@ -794,7 +870,13 @@ impl SoundCloudClient {
             .map_err(|e| format!("Failed to parse stream JSON: {e}"))?;
 
         if let Ok(mut guard) = self.response_cache.write() {
-            guard.insert(cache_key, (json.clone(), Instant::now()));
+            insert_bounded_ttl_cache(
+                &mut guard,
+                cache_key,
+                json.clone(),
+                RESPONSE_CACHE_TTL,
+                RESPONSE_CACHE_MAX_ENTRIES,
+            );
         }
 
         Ok(json)
@@ -1036,7 +1118,7 @@ impl SoundCloudClient {
         let cache_key = format!("library:{user_id}:{}", oauth_token.unwrap_or(""));
         if let Ok(guard) = self.response_cache.read()
             && let Some((val, timestamp)) = guard.get(&cache_key)
-                && timestamp.elapsed() < Duration::from_secs(45) {
+                && timestamp.elapsed() < RESPONSE_CACHE_TTL {
                     return Ok(val.clone());
                 }
 
@@ -1115,7 +1197,13 @@ impl SoundCloudClient {
         });
 
         if let Ok(mut guard) = self.response_cache.write() {
-            guard.insert(cache_key, (res.clone(), Instant::now()));
+            insert_bounded_ttl_cache(
+                &mut guard,
+                cache_key,
+                res.clone(),
+                RESPONSE_CACHE_TTL,
+                RESPONSE_CACHE_MAX_ENTRIES,
+            );
         }
 
         Ok(res)
@@ -1574,13 +1662,13 @@ impl SoundCloudClient {
     ) -> Result<StreamResolution, String> {
         if let Ok(guard) = self.stream_cache.read()
             && let Some((res, timestamp)) = guard.get(&track_id)
-                && timestamp.elapsed() < Duration::from_secs(600) {
+                && timestamp.elapsed() < STREAM_CACHE_TTL {
                     return Ok(res.clone());
                 }
 
         if let Ok(guard) = self.negative_stream_cache.read()
             && let Some((err_msg, timestamp)) = guard.get(&track_id)
-                && timestamp.elapsed() < Duration::from_secs(60) {
+                && timestamp.elapsed() < NEGATIVE_STREAM_CACHE_TTL {
                     log::info!("Track {track_id} returned from negative stream cache (TTL 60s): {err_msg}");
                     return Err(err_msg.clone());
                 }
@@ -1636,7 +1724,13 @@ impl SoundCloudClient {
         match self.resolve_stream_inner(track_id, oauth_token).await {
             Ok(res) => {
                 if let Ok(mut guard) = self.stream_cache.write() {
-                    guard.insert(track_id, (res.clone(), Instant::now()));
+                    insert_bounded_ttl_cache(
+                        &mut guard,
+                        track_id,
+                        res.clone(),
+                        STREAM_CACHE_TTL,
+                        STREAM_CACHE_MAX_ENTRIES,
+                    );
                 }
                 Ok(res)
             }
@@ -1653,7 +1747,13 @@ impl SoundCloudClient {
                         Ok(guest_res) => {
                             log::info!("Successfully resolved track {track_id} via unauthenticated proxy fallback!");
                             if let Ok(mut guard) = self.stream_cache.write() {
-                                guard.insert(track_id, (guest_res.clone(), Instant::now()));
+                                insert_bounded_ttl_cache(
+                                    &mut guard,
+                                    track_id,
+                                    guest_res.clone(),
+                                    STREAM_CACHE_TTL,
+                                    STREAM_CACHE_MAX_ENTRIES,
+                                );
                             }
                             return Ok(guest_res);
                         }
@@ -1670,7 +1770,13 @@ impl SoundCloudClient {
 
                 if !is_proxy_level_failure
                     && let Ok(mut guard) = self.negative_stream_cache.write() {
-                        guard.insert(track_id, (stage1_err.clone(), Instant::now()));
+                        insert_bounded_ttl_cache(
+                            &mut guard,
+                            track_id,
+                            stage1_err.clone(),
+                            NEGATIVE_STREAM_CACHE_TTL,
+                            NEGATIVE_STREAM_CACHE_MAX_ENTRIES,
+                        );
                     }
                 Err(stage1_err)
             }
@@ -1689,7 +1795,20 @@ impl SoundCloudClient {
             .await?;
 
         if !resp.status().is_success() {
-            return Err(format!("Get me failed with status: {}", resp.status()));
+            let status = resp.status();
+            if status == reqwest::StatusCode::UNAUTHORIZED {
+                return Err(
+                    "Invalid or expired oauth_token (HTTP 401). Copy a fresh oauth_token cookie from soundcloud.com."
+                        .to_string(),
+                );
+            }
+            if status == reqwest::StatusCode::FORBIDDEN {
+                return Err(
+                    "SoundCloud rejected the request (HTTP 403). Check your proxy/network or copy a fresh oauth_token cookie."
+                        .to_string(),
+                );
+            }
+            return Err(format!("SoundCloud /me validation failed with HTTP {status}"));
         }
 
         resp.json()
@@ -2253,5 +2372,55 @@ mod tests {
             encode_path_segment(urn),
             "soundcloud%3Asystem-playlists%3Apersonalized-tracks%3A123456"
         );
+    }
+
+    #[test]
+    fn test_bounded_ttl_cache_evicts_oldest_at_cap() {
+        let mut cache: HashMap<u64, (String, Instant)> = HashMap::new();
+        for i in 0..70u64 {
+            insert_bounded_ttl_cache(
+                &mut cache,
+                i,
+                format!("val-{i}"),
+                STREAM_CACHE_TTL,
+                STREAM_CACHE_MAX_ENTRIES,
+            );
+        }
+        assert_eq!(cache.len(), STREAM_CACHE_MAX_ENTRIES);
+        assert!(cache.contains_key(&69));
+        assert!(!cache.contains_key(&0));
+    }
+
+    #[test]
+    fn test_bounded_ttl_cache_prunes_expired_entries() {
+        let mut cache: HashMap<String, (i32, Instant)> = HashMap::new();
+        let expired = Instant::now() - Duration::from_secs(120);
+        cache.insert("stale-1".to_string(), (1, expired));
+        cache.insert("stale-2".to_string(), (2, expired));
+
+        insert_bounded_ttl_cache(
+            &mut cache,
+            "fresh".to_string(),
+            3,
+            RESPONSE_CACHE_TTL,
+            RESPONSE_CACHE_MAX_ENTRIES,
+        );
+
+        assert_eq!(cache.len(), 1);
+        assert!(cache.contains_key("fresh"));
+        assert!(!cache.contains_key("stale-1"));
+        assert!(!cache.contains_key("stale-2"));
+    }
+
+    #[test]
+    fn test_bounded_ttl_cache_updating_existing_key_keeps_peers() {
+        let mut cache: HashMap<u64, (i32, Instant)> = HashMap::new();
+        insert_bounded_ttl_cache(&mut cache, 1, 10, Duration::from_secs(60), 2);
+        insert_bounded_ttl_cache(&mut cache, 2, 20, Duration::from_secs(60), 2);
+        insert_bounded_ttl_cache(&mut cache, 1, 11, Duration::from_secs(60), 2);
+
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.get(&1).map(|(v, _)| *v), Some(11));
+        assert_eq!(cache.get(&2).map(|(v, _)| *v), Some(20));
     }
 }

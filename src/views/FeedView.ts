@@ -1,5 +1,6 @@
-import { scGetStream, scLogin } from '../ipc.ts';
+import { scGetStream } from '../ipc.ts';
 import { AudioEngine } from '../player/AudioEngine.ts';
+import { AppNavigator } from '../state/AppNavigator.ts';
 import { LikesStore } from '../state/LikesStore.ts';
 import {
   createTrackRow,
@@ -73,7 +74,7 @@ export class FeedView {
         </div>
       `;
       this.element.querySelector('#feed-btn-signin')?.addEventListener('click', () => {
-        scLogin();
+        AppNavigator.openSignIn();
       });
     }
   }

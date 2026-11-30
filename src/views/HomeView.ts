@@ -1,5 +1,5 @@
 import { scGetDiscover, scGetPlaylist } from '../ipc.ts';
-import { AudioEngine, toHighResArtwork, getPlaylistCover } from '../player/AudioEngine.ts';
+import { AudioEngine, toThumbnailArtwork, getPlaylistCover } from '../player/AudioEngine.ts';
 import { showToast } from '../components/Toast.ts';
 import { AppNavigator } from '../state/AppNavigator.ts';
 import type { Track, Playlist, DiscoverResponse, MixedSelectionItem } from '../types.ts';
@@ -146,8 +146,8 @@ export class HomeView {
         const author = item.user?.username || 'SoundCloud';
         const authorId = item.user?.id;
         const cover = isTrack
-          ? (toHighResArtwork(item.artwork_url) || getPlaylistCover(item))
-          : getPlaylistCover(item);
+          ? (toThumbnailArtwork(item.artwork_url) || getPlaylistCover(item, true))
+          : getPlaylistCover(item, true);
 
         const collectionKey = item.urn && item.urn.length > 0
           ? item.urn
@@ -221,16 +221,19 @@ export class HomeView {
           }
         });
 
-        card.addEventListener('click', () => {
+        card.addEventListener('click', (e) => {
+          if ((e.target as Element).closest('.card-play-hover-btn, .clickable-link')) {
+            return;
+          }
           if (isTrack) {
-            this.engine.playTrack(item as Track, [item as Track]);
+            void this.engine.playTrack(item as Track, [item as Track]);
           } else if (collectionKey) {
             this.onOpenPlaylist(collectionKey);
           } else if (Array.isArray(item.tracks) && item.tracks.length > 0) {
             const validTracks = item.tracks.filter((t: Track) => t && t.title);
             if (validTracks.length > 0) {
               const fallbackId = validTracks[0]?.id || 0;
-              this.engine.playCollection(fallbackId, validTracks, 0);
+              void this.engine.playCollection(fallbackId, validTracks, 0);
             } else {
               showToast('No playable tracks found in this selection');
             }

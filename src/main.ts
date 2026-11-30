@@ -4,6 +4,7 @@ import { AccountBar } from './components/AccountBar.ts';
 import { PlayerDock } from './components/PlayerDock.ts';
 import { QueueDrawer } from './components/QueueDrawer.ts';
 import { SettingsModal } from './components/SettingsModal.ts';
+import { SignInModal } from './components/SignInModal.ts';
 import { AddToPlaylistModal } from './components/AddToPlaylistModal.ts';
 import { HomeView } from './views/HomeView.ts';
 import { FeedView } from './views/FeedView.ts';
@@ -40,6 +41,7 @@ class App {
   private playerDock!: PlayerDock;
   private queueDrawer!: QueueDrawer;
   private settingsModal!: SettingsModal;
+  private signInModal!: SignInModal;
   private addToPlaylistModal!: AddToPlaylistModal;
 
   private currentViewType: ViewType = 'home';
@@ -60,6 +62,7 @@ class App {
       this.titlebar.updateSettings(updatedSettings);
     });
 
+    this.signInModal = new SignInModal();
     this.addToPlaylistModal = new AddToPlaylistModal();
 
     AppNavigator.register({
@@ -68,6 +71,7 @@ class App {
       onOpenTrack: (trackId) => this.openTrack(trackId, true),
       onOpenProfile: (userId) => this.openProfile(userId, true),
       onOpenAddToPlaylist: (track) => this.addToPlaylistModal.open(track),
+      onOpenSignIn: () => this.signInModal.open(),
     });
 
     this.titlebar = new Titlebar(
@@ -94,6 +98,9 @@ class App {
       },
       () => {
         this.openProfile(undefined, true);
+      },
+      () => {
+        this.signInModal.open();
       }
     );
 
@@ -112,6 +119,7 @@ class App {
     this.appRoot.appendChild(this.playerDock.getCurtain());
     this.appRoot.appendChild(this.playerDock.getElement());
     this.appRoot.appendChild(this.settingsModal.getElement());
+    this.appRoot.appendChild(this.signInModal.getElement());
     this.appRoot.appendChild(this.addToPlaylistModal.getElement());
 
     const initialState: HistoryState = { view: 'home' };
@@ -134,8 +142,11 @@ class App {
     LikesStore.getInstance().init().catch(() => {});
 
     onAuthUpdated(async () => {
-      await this.accountBar.refreshUser();
-      await LikesStore.getInstance().init(true);
+      const user = await this.accountBar.refreshUser(false);
+      LikesStore.getInstance().clear();
+      if (user) {
+        await LikesStore.getInstance().init(true);
+      }
       this.refreshCurrentView();
     });
   }

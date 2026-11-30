@@ -173,5 +173,10 @@ identifier = "allow-sc-toggle-follow"
 description = "Enables sc_toggle_follow command"
 commands.allow = ["sc_toggle_follow"]
 
+[[permission]]
+identifier = "allow-open-external-url"
+description = "Enables open_external_url command"
+commands.allow = ["open_external_url"]
+
 
 

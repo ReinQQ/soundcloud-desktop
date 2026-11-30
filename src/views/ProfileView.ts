@@ -5,7 +5,6 @@ import {
   scGetPlaylist,
   scGetUserProfile,
   scToggleFollow,
-  scLogin,
 } from '../ipc.ts';
 import { AudioEngine, toHighResArtwork, getPlaylistCover } from '../player/AudioEngine.ts';
 import { LikesStore } from '../state/LikesStore.ts';
@@ -203,7 +202,7 @@ export class ProfileView {
       </div>
     `;
     this.element.querySelector('#profile-btn-signin')?.addEventListener('click', () => {
-      scLogin().catch(console.error);
+      AppNavigator.openSignIn();
     });
   }
 
@@ -364,7 +363,7 @@ export class ProfileView {
         const title = pl.title;
         const author = pl.user?.username || 'SoundCloud';
         const authorId = pl.user?.id;
-        const cover = getPlaylistCover(pl);
+        const cover = getPlaylistCover(pl, true);
 
         const card = document.createElement('div');
         card.className = 'card-item';
@@ -412,7 +411,10 @@ export class ProfileView {
           }
         });
 
-        card.addEventListener('click', () => {
+        card.addEventListener('click', (e) => {
+          if ((e.target as Element).closest('.card-play-hover-btn, .clickable-link')) {
+            return;
+          }
           this.onOpenPlaylist(pl.id);
         });
 

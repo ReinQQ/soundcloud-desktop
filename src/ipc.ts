@@ -194,6 +194,10 @@ export async function scFrontendReady(): Promise<void> {
   return invoke('sc_frontend_ready');
 }
 
+export async function openExternalUrl(url: string): Promise<void> {
+  return invoke('open_external_url', { url });
+}
+
 export function onAuthUpdated(callback: (token?: string) => void): Promise<UnlistenFn> {
   return listen<string | undefined>('auth-updated', (event) => callback(event.payload));
 }

@@ -1,5 +1,5 @@
 import { scSearch, scGetPlaylist } from '../ipc.ts';
-import { AudioEngine, getPlaylistCover } from '../player/AudioEngine.ts';
+import { AudioEngine, getPlaylistCover, toThumbnailArtwork } from '../player/AudioEngine.ts';
 import { LikesStore } from '../state/LikesStore.ts';
 import { AppNavigator } from '../state/AppNavigator.ts';
 import {
@@ -262,7 +262,7 @@ export class SearchView {
       const title = pl.title;
       const author = pl.user?.username || 'SoundCloud';
       const authorId = pl.user?.id;
-      const cover = getPlaylistCover(pl);
+      const cover = getPlaylistCover(pl, true);
       const collectionKey = pl.urn || String(pl.id);
 
       const card = document.createElement('div');
@@ -312,7 +312,10 @@ export class SearchView {
         }
       });
 
-      card.addEventListener('click', () => {
+      card.addEventListener('click', (e) => {
+        if ((e.target as Element).closest('.card-play-hover-btn, .clickable-link')) {
+          return;
+        }
         this.onOpenPlaylist(collectionKey);
       });
 
@@ -328,7 +331,7 @@ export class SearchView {
 
     users.forEach((user) => {
       const name = user.username;
-      const avatar = user.avatar_url || 'https://a1.sndcdn.com/images/default_avatar_large.png';
+      const avatar = toThumbnailArtwork(user.avatar_url) || 'https://a1.sndcdn.com/images/default_avatar_large.png';
 
       const card = document.createElement('div');
       card.className = 'card-item';

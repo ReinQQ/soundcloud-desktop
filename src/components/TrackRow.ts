@@ -1,4 +1,4 @@
-import { AudioEngine, toHighResArtwork } from '../player/AudioEngine.ts';
+import { AudioEngine, toThumbnailArtwork } from '../player/AudioEngine.ts';
 import { LikesStore } from '../state/LikesStore.ts';
 import { AppNavigator } from '../state/AppNavigator.ts';
 import type { Track } from '../types.ts';
@@ -48,7 +48,7 @@ export function createTrackRow(options: {
   const artistId = track.user?.id;
   const durationSec = track.duration ? track.duration / 1000 : 0;
   const cover =
-    toHighResArtwork(track.artwork_url) ||
+    toThumbnailArtwork(track.artwork_url) ||
     fallbackCover ||
     'https://a1.sndcdn.com/images/default_avatar_large.png';
   const isLiked = likesStore.isLiked(track.id);
@@ -120,8 +120,11 @@ export function createTrackRow(options: {
     }
   });
 
-  row.addEventListener('click', () => {
-    engine.playTrack(track, queue, playIdx, collectionId);
+  row.addEventListener('click', (e) => {
+    if ((e.target as Element).closest('button, .clickable-link')) {
+      return;
+    }
+    void engine.playTrack(track, queue, playIdx, collectionId);
   });
 
   return row;

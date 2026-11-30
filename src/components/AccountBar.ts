@@ -1,6 +1,16 @@
-import { scLogin, scLogout, scGetMe, onAuthUpdated } from '../ipc.ts';
+import { scLogout, scGetMe } from '../ipc.ts';
+import { AppNavigator } from '../state/AppNavigator.ts';
 import { LikesStore } from '../state/LikesStore.ts';
 import type { User, ViewType } from '../types.ts';
+
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
 
 export class AccountBar {
   private element: HTMLElement;
@@ -8,24 +18,23 @@ export class AccountBar {
   private menuOpen: boolean = false;
   private onUserChanged?: (user: User | null) => void;
   private onNavigate?: (view: ViewType) => void;
+  private onOpenSignIn?: () => void;
 
   constructor(
     onUserChanged?: (user: User | null) => void,
-    onNavigate?: (view: ViewType) => void
+    onNavigate?: (view: ViewType) => void,
+    onOpenSignIn?: () => void
   ) {
     this.onUserChanged = onUserChanged;
     this.onNavigate = onNavigate;
+    this.onOpenSignIn = onOpenSignIn;
     this.element = document.createElement('div');
     this.element.className = 'header-account-bar';
     this.element.setAttribute('data-tauri-drag-region', 'false');
     this.element.style.setProperty('-webkit-app-region', 'no-drag');
 
     this.render();
-    this.refreshUser();
-
-    onAuthUpdated(() => {
-      this.refreshUser();
-    });
+    void this.refreshUser(false);
 
     document.addEventListener('click', (e) => {
       if (!this.element.contains(e.target as Node)) {
@@ -38,16 +47,17 @@ export class AccountBar {
     return this.element;
   }
 
-  public async refreshUser(): Promise<void> {
+  public async refreshUser(notify: boolean = true): Promise<User | null> {
     try {
       this.currentUser = await scGetMe();
-    } catch (_) {
+    } catch {
       this.currentUser = null;
     }
     this.render();
-    if (this.onUserChanged) {
+    if (notify && this.onUserChanged) {
       this.onUserChanged(this.currentUser);
     }
+    return this.currentUser;
   }
 
   private closeMenu(): void {
@@ -77,13 +87,17 @@ export class AccountBar {
         </button>
       `;
       this.element.querySelector('#account-btn-signin')?.addEventListener('click', () => {
-        scLogin().catch(err => console.error('Sign in error:', err));
+        if (this.onOpenSignIn) {
+          this.onOpenSignIn();
+        } else {
+          AppNavigator.openSignIn();
+        }
       });
       return;
     }
 
     const avatarUrl = this.currentUser.avatar_url || 'https://a1.sndcdn.com/images/default_avatar_large.png';
-    const username = this.currentUser.username || 'User';
+    const username = escapeHtml(this.currentUser.username || 'User');
 
     this.element.innerHTML = `
       <div class="account-avatar-btn" id="account-avatar-toggle" title="${username}">
@@ -114,7 +128,6 @@ export class AccountBar {
       this.closeMenu();
       await scLogout();
       LikesStore.getInstance().clear();
-      await this.refreshUser();
     });
   }
 }

@@ -6,6 +6,7 @@ interface NavigationHandlers {
   onOpenTrack?: (trackId: number) => void;
   onOpenProfile?: (userId?: number) => void;
   onOpenAddToPlaylist?: (track: Track) => void;
+  onOpenSignIn?: () => void;
 }
 
 const handlers: NavigationHandlers = {};
@@ -34,5 +35,9 @@ export const AppNavigator = {
 
   openAddToPlaylist(track: Track): void {
     handlers.onOpenAddToPlaylist?.(track);
+  },
+
+  openSignIn(): void {
+    handlers.onOpenSignIn?.();
   },
 };

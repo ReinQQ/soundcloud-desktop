@@ -180,8 +180,9 @@ pub async fn save_settings(
     new_settings.proxy_active = is_proxy_active;
 
     if let Err(e) = sc_client.rebuild_client(new_settings.proxy_enabled, &new_settings.proxy_url).await {
-        log::warn!("Failed to rebuild SoundCloudClient with new settings: {e}");
-        return Err(format!("Settings saved but proxy configuration failed: {e}"));
+        let safe_err = crate::settings::redact_credentials_in_text(&e);
+        log::warn!("Failed to rebuild SoundCloudClient with new settings: {safe_err}");
+        return Err(format!("Settings saved but proxy configuration failed: {safe_err}"));
     }
 
     new_settings
@@ -475,7 +476,10 @@ pub async fn sc_login(
                 non_windows_proxy_url = Some(u);
             }
         }
-        log::info!("sc_login using proxy endpoint: {clean_endpoint}");
+        log::info!(
+            "sc_login using proxy endpoint: {}",
+            crate::settings::redact_proxy_url(clean_endpoint)
+        );
     }
 
     #[cfg(windows)]
@@ -803,6 +807,29 @@ pub async fn sc_login(
     Ok(())
 }
 
+pub fn normalize_oauth_token(raw: &str) -> String {
+    let mut s = raw.trim();
+    s = s.trim_matches(|c| c == '"' || c == '\'').trim();
+
+    let lower = s.to_ascii_lowercase();
+    if lower.starts_with("oauth_token=") {
+        s = &s["oauth_token=".len()..];
+    } else if lower.starts_with("oauth ") {
+        s = &s["oauth ".len()..];
+    } else if lower.starts_with("bearer ") {
+        s = &s["bearer ".len()..];
+    }
+
+    if let Some((before_semi, _)) = s.split_once(';') {
+        s = before_semi;
+    }
+
+    s.trim()
+        .trim_matches(|c| c == '"' || c == '\'')
+        .trim()
+        .to_string()
+}
+
 #[tauri::command]
 pub async fn sc_login_with_token(
     app: AppHandle,
@@ -810,9 +837,12 @@ pub async fn sc_login_with_token(
     client: State<'_, SoundCloudClient>,
     settings: State<'_, Arc<RwLock<AppSettings>>>,
 ) -> Result<serde_json::Value, String> {
-    let clean_token = token.trim().trim_matches('"').to_string();
+    let clean_token = normalize_oauth_token(&token);
     if clean_token.is_empty() {
         return Err("OAuth token cannot be empty".to_string());
+    }
+    if clean_token.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("Invalid oauth_token format. Paste only the cookie value without spaces or line breaks.".to_string());
     }
 
     log::info!("sc_login_with_token: validating token via /me...");
@@ -824,15 +854,27 @@ pub async fn sc_login_with_token(
                 .unwrap_or("User");
             log::info!("OAuth token verified successfully for user: {username}");
             client.clear_user_cache();
+
+            let mut updated_settings = settings
+                .read()
+                .map_err(|e| format!("Failed to acquire read lock on settings: {e}"))?
+                .clone();
+            updated_settings.oauth_token = Some(clean_token.clone());
+            updated_settings
+                .save(&app)
+                .map_err(|e| format!("Token verified, but failed to persist settings: {e}"))?;
+
             if let Ok(mut lock) = settings.write() {
                 lock.oauth_token = Some(clean_token.clone());
-                let _ = lock.save(&app);
+            } else {
+                return Err("Failed to acquire write lock on settings".to_string());
             }
+
             let _ = app.emit_to("main", "auth-updated", clean_token);
             Ok(user)
         }
         Ok(_) => Err("Invalid response from SoundCloud API: missing user ID".to_string()),
-        Err(e) => Err(format!("Token validation failed: {e}")),
+        Err(e) => Err(crate::settings::redact_credentials_in_text(&e)),
     }
 }
 
@@ -994,16 +1036,17 @@ pub async fn test_proxy(
             (Some(ip.clone()), Some(format!("{c} ({code})")), format!("HTTP 200 OK (Exit IP: {ip}, Country: {c})"))
         }
         Err(e) => {
+            let safe_err = crate::settings::redact_credentials_in_text(&e.to_string());
             return Ok(ProxyTestDetails {
                 success: false,
                 direct_ip,
                 exit_ip: None,
                 country: None,
-                step1_ip_status: format!("Connection failed: {e}"),
+                step1_ip_status: format!("Connection failed: {safe_err}"),
                 step2_resolve_status: "Skipped".to_string(),
                 step3_media_status: "Skipped".to_string(),
                 bytes_received: 0,
-                error: Some(format!("Failed to connect via proxy: {e}")),
+                error: Some(format!("Failed to connect via proxy: {safe_err}")),
             });
         }
     };
@@ -1064,6 +1107,7 @@ pub async fn test_proxy(
             })
         }
         Err(e) => {
+            let safe_err = crate::settings::redact_credentials_in_text(&e.to_string());
             Ok(ProxyTestDetails {
                 success: false,
                 direct_ip,
@@ -1071,9 +1115,9 @@ pub async fn test_proxy(
                 country,
                 step1_ip_status: step1_status,
                 step2_resolve_status: step2_status,
-                step3_media_status: format!("Fetch error: {e}"),
+                step3_media_status: format!("Fetch error: {safe_err}"),
                 bytes_received: 0,
-                error: Some(format!("Media byte fetch failed: {e}")),
+                error: Some(format!("Media byte fetch failed: {safe_err}")),
             })
         }
     }
@@ -1240,6 +1284,69 @@ pub async fn sc_toggle_follow(
         .and_then(|s| s.oauth_token.clone())
         .ok_or_else(|| "Authentication required to follow users".to_string())?;
     client.toggle_follow(user_id, follow, &token).await
+}
+
+#[tauri::command]
+pub fn open_external_url(url: String) -> Result<(), String> {
+    let parsed = url::Url::parse(url.trim())
+        .map_err(|e| format!("Invalid external URL: {e}"))?;
+
+    if parsed.scheme() != "https" {
+        return Err("Only HTTPS URLs are allowed".to_string());
+    }
+
+    let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
+    if host != "soundcloud.com" && !host.ends_with(".soundcloud.com") {
+        return Err("Only SoundCloud URLs can be opened from this action".to_string());
+    }
+
+    let target = parsed.as_str();
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        std::process::Command::new("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler", target])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| format!("Failed to open browser: {e}"))?;
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(target)
+            .spawn()
+            .map_err(|e| format!("Failed to open browser: {e}"))?;
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(target)
+            .spawn()
+            .map_err(|e| format!("Failed to open browser: {e}"))?;
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_oauth_token;
+
+    #[test]
+    fn test_normalize_oauth_token() {
+        assert_eq!(normalize_oauth_token("  2-292011-abc-xyz  "), "2-292011-abc-xyz");
+        assert_eq!(normalize_oauth_token("\"2-292011-abc-xyz\""), "2-292011-abc-xyz");
+        assert_eq!(normalize_oauth_token("'2-292011-abc-xyz'"), "2-292011-abc-xyz");
+        assert_eq!(normalize_oauth_token("oauth_token=2-292011-abc-xyz"), "2-292011-abc-xyz");
+        assert_eq!(normalize_oauth_token("OAUTH_TOKEN=\"2-292011-abc-xyz\"; Path=/; HttpOnly"), "2-292011-abc-xyz");
+        assert_eq!(normalize_oauth_token("OAuth 2-292011-abc-xyz"), "2-292011-abc-xyz");
+        assert_eq!(normalize_oauth_token("Bearer 2-292011-abc-xyz"), "2-292011-abc-xyz");
+        assert_eq!(normalize_oauth_token("   \"\"  "), "");
+    }
 }
 
 

@@ -1,5 +1,6 @@
 import { scGetMe, scGetLibrary, scAddTrackToPlaylist, scCreatePlaylist } from '../ipc.ts';
-import { getPlaylistCover, toHighResArtwork } from '../player/AudioEngine.ts';
+import { getPlaylistCover, toThumbnailArtwork } from '../player/AudioEngine.ts';
+import { AppNavigator } from '../state/AppNavigator.ts';
 import { showToast } from './Toast.ts';
 import type { Playlist, Track } from '../types.ts';
 
@@ -77,10 +78,15 @@ export class AddToPlaylistModal {
     const body = this.element.querySelector('#atp-modal-body');
     if (!body) return;
     body.innerHTML = `
-      <div style="text-align: center; padding: 24px 12px; color: var(--text-secondary); font-size: 13px;">
-        Please sign in to SoundCloud to add tracks to your playlists.
+      <div style="text-align: center; padding: 24px 12px; color: var(--text-secondary); font-size: 13px; display: flex; flex-direction: column; align-items: center; gap: 14px;">
+        <div>Please sign in to SoundCloud to add tracks to your playlists.</div>
+        <button class="btn-primary" id="atp-btn-signin" type="button">Sign In</button>
       </div>
     `;
+    body.querySelector('#atp-btn-signin')?.addEventListener('click', () => {
+      this.close();
+      AppNavigator.openSignIn();
+    });
   }
 
   private renderBody(): void {
@@ -88,7 +94,7 @@ export class AddToPlaylistModal {
     if (!body || !this.targetTrack) return;
 
     const track = this.targetTrack;
-    const trackCover = toHighResArtwork(track.artwork_url) || 'https://a1.sndcdn.com/images/default_avatar_large.png';
+    const trackCover = toThumbnailArtwork(track.artwork_url) || 'https://a1.sndcdn.com/images/default_avatar_large.png';
 
     const filtered = this.playlists.filter((pl) =>
       pl.title.toLowerCase().includes(this.searchQuery.toLowerCase())
@@ -96,7 +102,7 @@ export class AddToPlaylistModal {
 
     body.innerHTML = `
       <div class="atp-track-preview">
-        <img src="${trackCover}" alt="${track.title}" class="atp-track-thumb" />
+        <img src="${trackCover}" alt="${track.title}" class="atp-track-thumb" loading="lazy" decoding="async" />
         <div style="min-width: 0; flex: 1;">
           <div style="font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">${track.title}</div>
           <div style="font-size: 11.5px; color: var(--text-secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">${track.user?.username || 'SoundCloud'}</div>
@@ -195,12 +201,12 @@ export class AddToPlaylistModal {
         Array.isArray(pl.tracks) &&
         pl.tracks.some((t) => t && t.id === this.targetTrack?.id)
       );
-      const cover = getPlaylistCover(pl);
+      const cover = getPlaylistCover(pl, true);
 
       const row = document.createElement('div');
       row.className = 'atp-playlist-row';
       row.innerHTML = `
-        <img src="${cover}" alt="${pl.title}" class="atp-pl-thumb" />
+        <img src="${cover}" alt="${pl.title}" class="atp-pl-thumb" loading="lazy" decoding="async" />
         <div style="flex: 1; min-width: 0;">
           <div style="font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">${pl.title}</div>
           <div style="font-size: 11.5px; color: var(--text-tertiary);">${pl.track_count ?? pl.tracks?.length ?? 0} tracks</div>

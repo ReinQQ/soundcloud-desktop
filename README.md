@@ -71,3 +71,7 @@ npx tauri build
 ```
 
 Pushing a version tag (for example `v0.2.3`) triggers [`.github/workflows/release.yml`](.github/workflows/release.yml) to build the Windows NSIS installer, generate cryptographic updater signatures, and publish `latest.json` alongside release artifacts on GitHub Releases.
+
+## License
+
+Licensed under the [MIT License](LICENSE).

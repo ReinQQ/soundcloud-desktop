@@ -2,7 +2,7 @@ use crate::discord_rpc::{
     sanitize_text, validate_cover_url, validate_track_url, DiscordRpcHandle, TrackPayload,
 };
 use crate::settings::AppSettings;
-use crate::soundcloud::{self, SoundCloudClient, StreamResolution};
+use crate::soundcloud::{self, GetMeError, SoundCloudClient, StreamResolution};
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -84,6 +84,12 @@ pub fn get_settings(
         .read()
         .map(|s| s.clone())
         .map_err(|e| format!("Failed to acquire read lock on settings: {e}"))
+}
+
+fn preserve_server_managed_fields(target: &mut AppSettings, current: &AppSettings) {
+    target.oauth_token = current.oauth_token.clone();
+    target.cached_client_id = current.cached_client_id.clone();
+    target.datadome_cookie = current.datadome_cookie.clone();
 }
 
 #[tauri::command]
@@ -185,15 +191,14 @@ pub async fn save_settings(
         return Err(format!("Settings saved but proxy configuration failed: {safe_err}"));
     }
 
+    let mut current = settings
+        .write()
+        .map_err(|_| "Failed to acquire write lock on settings".to_string())?;
+    preserve_server_managed_fields(&mut new_settings, &current);
     new_settings
         .save(&app)
         .map_err(|e| format!("Failed to persist settings: {e}"))?;
-
-    if let Ok(mut current) = settings.write() {
-        *current = new_settings.clone();
-    } else {
-        return Err("Failed to acquire write lock on settings".to_string());
-    }
+    *current = new_settings.clone();
 
     Ok(new_settings)
 }
@@ -552,12 +557,18 @@ pub async fn sc_login(
         .parse::<url::Url>()
         .map_err(|e| format!("Invalid signin URL: {e}"))?;
 
+    let oauth_icon = tauri::image::Image::from_bytes(include_bytes!("../icons/128x128@2x.png"))
+        .map_err(|e| format!("Failed to load oauth-login window icon: {e}"))?;
+    let popup_icon = oauth_icon.clone();
+
     let mut builder = WebviewWindowBuilder::new(
         &app,
         "oauth-login",
         WebviewUrl::External(signin_url),
     )
     .title("Sign In - SoundCloud")
+    .icon(oauth_icon)
+    .map_err(|e| format!("Failed to attach oauth-login window icon: {e}"))?
     .user_agent(crate::soundcloud::CHROME_USER_AGENT)
     .inner_size(520.0, 720.0)
     .center()
@@ -568,9 +579,9 @@ pub async fn sc_login(
             let token_opt = nav_url
                 .query_pairs()
                 .find(|(k, _)| k == "token")
-                .map(|(_, v)| v.to_string());
-            if let Some(token) = token_opt
-                && !token.is_empty() {
+                .map(|(_, v)| normalize_oauth_token(&v))
+                .filter(|v| !v.is_empty());
+            if let Some(token) = token_opt {
                     let client_clone = client_for_nav.clone();
                     let settings_clone = settings_for_nav.clone();
                     let app_clone = app_handle_for_nav.clone();
@@ -633,13 +644,20 @@ pub async fn sc_login(
         );
         let popup_label = label.clone();
         let popup_app_inner = popup_app.clone();
-        let mut p_builder = WebviewWindowBuilder::new(
+        let popup_builder = WebviewWindowBuilder::new(
             &popup_app,
             label,
             WebviewUrl::External(url),
         )
         .window_features(features)
-        .title("Sign In - SoundCloud")
+        .title("Sign In - SoundCloud");
+        let mut p_builder = match popup_builder.icon(popup_icon.clone()) {
+            Ok(b) => b,
+            Err(e) => {
+                log::warn!("Failed to attach popup icon: {e}");
+                return tauri::webview::NewWindowResponse::Deny;
+            }
+        }
         .user_agent(crate::soundcloud::CHROME_USER_AGENT)
         .data_directory(popup_oauth_dir.clone())
         .initialization_script(&popup_script_str)
@@ -731,9 +749,9 @@ pub async fn sc_login(
             if let Ok(cookies) = win_poll.cookies_for_url(sc_url.clone()) {
                 for c in cookies {
                     if c.name() == "oauth_token" {
-                        let val = c.value().trim().trim_matches('"');
+                        let val = normalize_oauth_token(c.value());
                         if !val.is_empty() {
-                            detected_token = Some(val.to_string());
+                            detected_token = Some(val);
                         }
                     } else if c.name() == "datadome" {
                         let val = c.value().trim().trim_matches('"');
@@ -747,9 +765,9 @@ pub async fn sc_login(
             if let Ok(cookies) = win_poll.cookies() {
                 for c in cookies {
                     if c.name() == "oauth_token" && detected_token.is_none() {
-                        let val = c.value().trim().trim_matches('"');
+                        let val = normalize_oauth_token(c.value());
                         if !val.is_empty() {
-                            detected_token = Some(val.to_string());
+                            detected_token = Some(val);
                         }
                     } else if c.name() == "datadome" && detected_datadome.is_none() {
                         let val = c.value().trim().trim_matches('"');
@@ -846,8 +864,8 @@ pub async fn sc_login_with_token(
     }
 
     log::info!("sc_login_with_token: validating token via /me...");
-    match client.get_me(&clean_token).await {
-        Ok(user) if user.get("id").is_some() => {
+    match client.get_me_checked(&clean_token).await {
+        Ok(user) => {
             let username = user
                 .get("username")
                 .and_then(|u| u.as_str())
@@ -855,26 +873,28 @@ pub async fn sc_login_with_token(
             log::info!("OAuth token verified successfully for user: {username}");
             client.clear_user_cache();
 
-            let mut updated_settings = settings
-                .read()
-                .map_err(|e| format!("Failed to acquire read lock on settings: {e}"))?
-                .clone();
-            updated_settings.oauth_token = Some(clean_token.clone());
-            updated_settings
-                .save(&app)
-                .map_err(|e| format!("Token verified, but failed to persist settings: {e}"))?;
-
-            if let Ok(mut lock) = settings.write() {
+            {
+                let mut lock = settings
+                    .write()
+                    .map_err(|_| "Failed to acquire write lock on settings".to_string())?;
+                let mut updated_settings = lock.clone();
+                updated_settings.oauth_token = Some(clean_token.clone());
+                updated_settings
+                    .save(&app)
+                    .map_err(|e| format!("Token verified, but failed to persist settings: {e}"))?;
                 lock.oauth_token = Some(clean_token.clone());
-            } else {
-                return Err("Failed to acquire write lock on settings".to_string());
             }
 
             let _ = app.emit_to("main", "auth-updated", clean_token);
             Ok(user)
         }
-        Ok(_) => Err("Invalid response from SoundCloud API: missing user ID".to_string()),
-        Err(e) => Err(crate::settings::redact_credentials_in_text(&e)),
+        Err(GetMeError::Unauthorized(err)) => {
+            Err(crate::settings::redact_credentials_in_text(&err))
+        }
+        Err(GetMeError::Recoverable(err)) => Err(format!(
+            "Could not verify oauth_token due to a proxy, network, or SoundCloud protection issue (existing settings were preserved): {}",
+            crate::settings::redact_credentials_in_text(&err)
+        )),
     }
 }
 
@@ -922,6 +942,7 @@ pub fn sc_logout(
 
 #[tauri::command]
 pub async fn sc_get_me(
+    app: AppHandle,
     client: State<'_, SoundCloudClient>,
     settings: State<'_, Arc<RwLock<AppSettings>>>,
 ) -> Result<Option<serde_json::Value>, String> {
@@ -930,12 +951,32 @@ pub async fn sc_get_me(
         lock.oauth_token.clone()
     };
 
-    match token {
-        Some(t) => match client.get_me(&t).await {
-            Ok(val) => Ok(Some(val)),
-            Err(_) => Ok(None),
-        },
-        None => Ok(None),
+    let Some(t) = token else {
+        return Ok(None);
+    };
+
+    match client.get_me_checked(&t).await {
+        Ok(val) => Ok(Some(val)),
+        Err(GetMeError::Unauthorized(reason)) => {
+            log::warn!(
+                "sc_get_me received confirmed terminal 401 Unauthorized after fresh client_id; clearing oauth_token: {reason}"
+            );
+            if let Ok(mut lock) = settings.write()
+                && lock.oauth_token.as_deref() == Some(t.as_str())
+            {
+                lock.oauth_token = None;
+                let _ = lock.save(&app);
+            }
+            client.clear_user_cache();
+            Ok(None)
+        }
+        Err(GetMeError::Recoverable(reason)) => {
+            let safe_reason = crate::settings::redact_credentials_in_text(&reason);
+            log::warn!(
+                "sc_get_me encountered recoverable error; preserving oauth_token: {safe_reason}"
+            );
+            Err(format!("RECOVERABLE_AUTH_ERROR: {safe_reason}"))
+        }
     }
 }
 
@@ -1334,7 +1375,8 @@ pub fn open_external_url(url: String) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::normalize_oauth_token;
+    use super::{normalize_oauth_token, preserve_server_managed_fields};
+    use crate::settings::AppSettings;
 
     #[test]
     fn test_normalize_oauth_token() {
@@ -1346,6 +1388,31 @@ mod tests {
         assert_eq!(normalize_oauth_token("OAuth 2-292011-abc-xyz"), "2-292011-abc-xyz");
         assert_eq!(normalize_oauth_token("Bearer 2-292011-abc-xyz"), "2-292011-abc-xyz");
         assert_eq!(normalize_oauth_token("   \"\"  "), "");
+    }
+
+    #[test]
+    fn test_preserve_server_managed_fields_keeps_auth_tokens() {
+        let current = AppSettings {
+            oauth_token: Some("2-persisted-token".to_string()),
+            cached_client_id: Some("abc123clientid".to_string()),
+            datadome_cookie: Some("dd-cookie-value".to_string()),
+            ..Default::default()
+        };
+        let mut incoming = AppSettings {
+            proxy_enabled: true,
+            proxy_url: "socks5://127.0.0.1:10808".to_string(),
+            oauth_token: None,
+            cached_client_id: None,
+            datadome_cookie: None,
+            ..Default::default()
+        };
+
+        preserve_server_managed_fields(&mut incoming, &current);
+
+        assert!(incoming.proxy_enabled);
+        assert_eq!(incoming.oauth_token.as_deref(), Some("2-persisted-token"));
+        assert_eq!(incoming.cached_client_id.as_deref(), Some("abc123clientid"));
+        assert_eq!(incoming.datadome_cookie.as_deref(), Some("dd-cookie-value"));
     }
 }
 

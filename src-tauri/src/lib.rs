@@ -354,13 +354,12 @@ pub fn run() {
                 &[&toggle_item, &play_pause_item, &next_item, &quit_item],
             )?;
 
-            let mut tray_builder = TrayIconBuilder::new()
+            let tray_icon = tauri::image::Image::from_bytes(include_bytes!("../icons/32x32.png"))?;
+            let tray_builder = TrayIconBuilder::new()
+                .icon(tray_icon)
+                .icon_as_template(false)
                 .menu(&tray_menu)
                 .show_menu_on_left_click(false);
-
-            if let Some(icon) = app.default_window_icon() {
-                tray_builder = tray_builder.icon(icon.clone());
-            }
 
             let _tray = tray_builder
                 .on_menu_event(|app, event| match event.id().as_ref() {

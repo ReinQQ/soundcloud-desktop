@@ -1,6 +1,6 @@
 [package]
 name = "app"
-version = "0.2.3"
+version = "0.2.4"
 description = "SoundCloud Native Desktop Client using Tauri v2"
 authors = ["ReinQQ"]
 license = "MIT"

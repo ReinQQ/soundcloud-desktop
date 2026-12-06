@@ -8,6 +8,7 @@ import {
   scLoginWithToken,
   scLogout,
   scGetMe,
+  formatAuthError,
   openExternalUrl,
   onAuthUpdated,
 } from '../ipc.ts';
@@ -33,6 +34,7 @@ export class SettingsModal {
   private element: HTMLElement;
   private settings: AppSettings | null = null;
   private currentUser: User | null = null;
+  private authError: string | null = null;
   private isOpen: boolean = false;
   private selectedProtocol: string = 'socks5';
   private tokenVisible: boolean = false;
@@ -49,10 +51,9 @@ export class SettingsModal {
     onAuthUpdated(async () => {
       if (!this.isOpen) return;
       try {
-        this.settings = await getSettings();
-        this.currentUser = await scGetMe();
-      } catch {
-        this.currentUser = null;
+        await this.refreshAuthState();
+      } catch (err) {
+        console.error('Failed to refresh settings on auth update:', err);
       }
       this.render();
     });
@@ -62,14 +63,19 @@ export class SettingsModal {
     return this.element;
   }
 
+  private async refreshAuthState(): Promise<void> {
+    this.settings = await getSettings();
+    try {
+      this.currentUser = await scGetMe();
+      this.authError = null;
+    } catch (err: unknown) {
+      this.authError = formatAuthError(err);
+    }
+  }
+
   public async open(): Promise<void> {
     try {
-      this.settings = await getSettings();
-      try {
-        this.currentUser = await scGetMe();
-      } catch (_) {
-        this.currentUser = null;
-      }
+      await this.refreshAuthState();
       this.parseProxyProtocol();
       this.render();
       this.isOpen = true;
@@ -116,16 +122,42 @@ export class SettingsModal {
     if (this.currentUser && this.currentUser.username) {
       const avatarUrl = this.currentUser.avatar_url || 'https://a1.sndcdn.com/images/default_avatar_large.png';
       const username = escapeHtml(this.currentUser.username);
+      const statusHtml = this.authError
+        ? `<div class="settings-label-desc" style="color: #f59e0b;" title="${escapeHtml(this.authError)}">Connection / proxy issue &mdash; Retry</div>`
+        : `<div class="settings-label-desc" style="color: #22c55e;">Connected to SoundCloud</div>`;
       return `
         <div class="settings-row" style="align-items: center;">
           <div style="display: flex; align-items: center; gap: 12px;">
             <img src="${avatarUrl}" style="width: 36px; height: 36px; border-radius: 50%; object-fit: cover;" alt="${username}" />
             <div>
               <div class="settings-label-title">${username}</div>
-              <div class="settings-label-desc" style="color: #22c55e;">Connected to SoundCloud</div>
+              ${statusHtml}
             </div>
           </div>
-          <button class="btn-secondary" id="modal-btn-signout" style="padding: 0 14px; height: 32px; font-size: 12px;">Sign Out</button>
+          <div style="display: flex; align-items: center; gap: 8px;">
+            ${this.authError ? `<button class="btn-secondary" id="modal-btn-retry-auth" style="padding: 0 14px; height: 32px; font-size: 12px;">Retry</button>` : ''}
+            <button class="btn-secondary" id="modal-btn-signout" style="padding: 0 14px; height: 32px; font-size: 12px;">Sign Out</button>
+          </div>
+        </div>
+      `;
+    }
+
+    if (this.authError || Boolean(this.settings?.oauth_token)) {
+      const safeErr = escapeHtml(
+        this.authError || 'Session token is saved, but profile verification could not reach SoundCloud.'
+      );
+      return `
+        <div class="settings-row" style="align-items: center;">
+          <div style="min-width: 0; flex: 1;">
+            <div class="settings-label-title">Signed in (session saved)</div>
+            <div class="settings-label-desc" style="color: #f59e0b;" title="${safeErr}">
+              Connection / proxy issue &mdash; Retry
+            </div>
+          </div>
+          <div style="display: flex; align-items: center; gap: 8px; flex-shrink: 0;">
+            <button class="btn-secondary" id="modal-btn-retry-auth" style="padding: 0 14px; height: 32px; font-size: 12px;">Retry</button>
+            <button class="btn-secondary" id="modal-btn-signout" style="padding: 0 14px; height: 32px; font-size: 12px;">Sign Out</button>
+          </div>
         </div>
       `;
     }
@@ -338,11 +370,27 @@ export class SettingsModal {
       }
     });
 
+    const retryAuthBtn = this.element.querySelector<HTMLButtonElement>('#modal-btn-retry-auth');
+    retryAuthBtn?.addEventListener('click', async () => {
+      retryAuthBtn.disabled = true;
+      retryAuthBtn.textContent = 'Checking...';
+      try {
+        await this.refreshAuthState();
+      } catch (err) {
+        console.error('Failed to retry auth check:', err);
+      }
+      this.render();
+      if (!this.authError && this.settings) {
+        this.onSettingsUpdated(this.settings);
+      }
+    });
+
     const signOutBtn = this.element.querySelector('#modal-btn-signout');
     signOutBtn?.addEventListener('click', async () => {
       await scLogout();
       LikesStore.getInstance().clear();
       this.currentUser = null;
+      this.authError = null;
       this.settings = await getSettings();
       this.render();
       this.onSettingsUpdated(this.settings);
@@ -386,6 +434,7 @@ export class SettingsModal {
       try {
         const user = await scLoginWithToken(rawToken);
         this.currentUser = user;
+        this.authError = null;
         this.tokenVisible = false;
         this.settings = await getSettings();
         showToast(`Signed in as ${user.username || 'SoundCloud'}`);
@@ -554,18 +603,26 @@ export class SettingsModal {
           saveBtn.textContent = 'Saving...';
         }
         this.settings = await saveSettings(this.settings);
-        this.onSettingsUpdated(this.settings);
-        if (proxyStatusEl) {
-          proxyStatusEl.style.display = 'block';
-          proxyStatusEl.style.color = '#22c55e';
-          proxyStatusEl.textContent = 'Settings saved and applied successfully.';
+        const shouldRecheckAuth = Boolean(this.authError) || (Boolean(this.settings.oauth_token) && !this.currentUser);
+        if (shouldRecheckAuth) {
+          await this.refreshAuthState();
+          this.render();
         }
-        if (saveBtn) {
-          saveBtn.textContent = 'Saved!';
+        this.onSettingsUpdated(this.settings);
+        const liveStatusEl = this.element.querySelector<HTMLElement>('#proxy-test-status');
+        if (liveStatusEl) {
+          liveStatusEl.style.display = 'block';
+          liveStatusEl.style.color = '#22c55e';
+          liveStatusEl.textContent = 'Settings saved and applied successfully.';
+        }
+        const liveSaveBtn = this.element.querySelector<HTMLButtonElement>('#modal-btn-save');
+        if (liveSaveBtn) {
+          liveSaveBtn.textContent = 'Saved!';
           setTimeout(() => {
-            if (saveBtn) {
-              saveBtn.disabled = false;
-              saveBtn.textContent = 'Save';
+            const btn = this.element.querySelector<HTMLButtonElement>('#modal-btn-save');
+            if (btn) {
+              btn.disabled = false;
+              btn.textContent = 'Save';
             }
           }, 1500);
         }

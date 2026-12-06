@@ -116,6 +116,11 @@ export async function scGetMe(): Promise<User | null> {
   return invoke<User | null>('sc_get_me');
 }
 
+export function formatAuthError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  return raw.replace(/^RECOVERABLE_AUTH_ERROR:\s*/i, '').trim() || 'Connection or proxy error';
+}
+
 export async function scAddTrackToPlaylist(playlistId: number, trackId: number): Promise<Playlist> {
   return invoke<Playlist>('sc_add_track_to_playlist', { playlistId, trackId });
 }

@@ -48,6 +48,133 @@ fn insert_bounded_ttl_cache<K, V>(
     map.insert(key, (value, now));
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GetMeError {
+    Unauthorized(String),
+    Recoverable(String),
+}
+
+impl std::fmt::Display for GetMeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unauthorized(msg) | Self::Recoverable(msg) => f.write_str(msg),
+        }
+    }
+}
+
+pub(crate) fn is_html_body(content_type: Option<&str>, body: &str) -> bool {
+    if let Some(ct) = content_type {
+        let lower_ct = ct.to_ascii_lowercase();
+        if lower_ct.contains("text/html") || lower_ct.contains("application/xhtml") {
+            return true;
+        }
+    }
+    let trimmed = body.trim_start_matches('\u{feff}').trim_start();
+    let prefix: String = trimmed.chars().take(16).collect::<String>().to_ascii_lowercase();
+    prefix.starts_with("<!doctype")
+        || prefix.starts_with("<html")
+        || prefix.starts_with("<head")
+        || prefix.starts_with("<body")
+        || prefix.starts_with("<script")
+}
+
+pub(crate) fn is_datadome_response(
+    status: reqwest::StatusCode,
+    content_type: Option<&str>,
+    has_datadome_header: bool,
+    body: &str,
+) -> bool {
+    if has_datadome_header && !status.is_success() {
+        return true;
+    }
+    let lower_body = body.to_ascii_lowercase();
+    if lower_body.contains("geo.captcha-delivery.com")
+        || lower_body.contains("captcha-delivery.com")
+        || lower_body.contains("datadome")
+        || lower_body.contains("dd.js")
+        || lower_body.contains("cf-challenge")
+        || lower_body.contains("attention required")
+    {
+        return true;
+    }
+    status == reqwest::StatusCode::FORBIDDEN && is_html_body(content_type, body)
+}
+
+pub(crate) fn classify_me_response(
+    status: reqwest::StatusCode,
+    content_type: Option<&str>,
+    has_datadome_header: bool,
+    body: &str,
+    client_id_fresh: bool,
+) -> Result<serde_json::Value, GetMeError> {
+    let html = is_html_body(content_type, body);
+    let datadome = is_datadome_response(status, content_type, has_datadome_header, body);
+
+    if status.is_success() {
+        if html || datadome {
+            return Err(GetMeError::Recoverable(
+                "SoundCloud /me returned an unexpected HTML/challenge page instead of JSON".to_string(),
+            ));
+        }
+        let parsed: serde_json::Value = serde_json::from_str(body).map_err(|e| {
+            GetMeError::Recoverable(format!("Failed to parse user profile JSON: {e}"))
+        })?;
+        if parsed.get("id").is_none() {
+            return Err(GetMeError::Recoverable(
+                "SoundCloud /me response missing user ID".to_string(),
+            ));
+        }
+        return Ok(parsed);
+    }
+
+    if status == reqwest::StatusCode::PROXY_AUTHENTICATION_REQUIRED {
+        return Err(GetMeError::Recoverable(
+            "Proxy authentication failed (HTTP 407). Check proxy credentials.".to_string(),
+        ));
+    }
+
+    if status == reqwest::StatusCode::FORBIDDEN {
+        return Err(GetMeError::Recoverable(
+            "SoundCloud rejected the request (HTTP 403 / DataDome or geo-block). Check your proxy or network.".to_string(),
+        ));
+    }
+
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        return Err(GetMeError::Recoverable(
+            "SoundCloud rate limited the request (HTTP 429). Try again shortly.".to_string(),
+        ));
+    }
+
+    if status.is_server_error() {
+        return Err(GetMeError::Recoverable(format!(
+            "SoundCloud /me returned transient server error HTTP {status}"
+        )));
+    }
+
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        if html || datadome {
+            return Err(GetMeError::Recoverable(
+                "SoundCloud /me returned HTTP 401 with an HTML/DataDome body; preserving session."
+                    .to_string(),
+            ));
+        }
+        if !client_id_fresh {
+            return Err(GetMeError::Recoverable(
+                "SoundCloud /me returned HTTP 401 before client_id verification; preserving session."
+                    .to_string(),
+            ));
+        }
+        return Err(GetMeError::Unauthorized(
+            "Invalid or expired oauth_token (HTTP 401). Copy a fresh oauth_token cookie from soundcloud.com."
+                .to_string(),
+        ));
+    }
+
+    Err(GetMeError::Recoverable(format!(
+        "SoundCloud /me returned HTTP {status}"
+    )))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StreamResolution {
     pub stream_url: String,
@@ -526,12 +653,17 @@ impl SoundCloudClient {
             .parse::<url::Url>()
             .map_err(|e| format!("Invalid URL: {e}"))?;
 
+        let dd_icon = tauri::image::Image::from_bytes(include_bytes!("../icons/128x128@2x.png"))
+            .map_err(|e| format!("Failed to load dd-refresh window icon: {e}"))?;
+
         let mut builder = WebviewWindowBuilder::new(
             &self.app_handle,
             "dd-refresh",
             WebviewUrl::External(sc_login_url),
         )
         .title("SoundCloud Verification")
+        .icon(dd_icon)
+        .map_err(|e| format!("Failed to set dd-refresh window icon: {e}"))?
         .user_agent(CHROME_USER_AGENT)
         .visible(false)
         .inner_size(480.0, 680.0)
@@ -1783,37 +1915,111 @@ impl SoundCloudClient {
         }
     }
 
-    pub async fn get_me(&self, oauth_token: &str) -> Result<serde_json::Value, String> {
-        let resp = self
-            .execute_api_request(
-                reqwest::Method::GET,
-                "https://api-v2.soundcloud.com/me",
-                &[],
-                None,
-                Some(oauth_token),
-            )
-            .await?;
+    async fn send_me_once(
+        &self,
+        client_id: &str,
+        oauth_token: &str,
+    ) -> Result<(reqwest::StatusCode, Option<String>, bool, String), GetMeError> {
+        let client = self.client().await;
+        let req = client
+            .get("https://api-v2.soundcloud.com/me")
+            .query(&[("client_id", client_id)]);
+        let req = self.apply_browser_headers(req, Some(oauth_token));
 
-        if !resp.status().is_success() {
-            let status = resp.status();
-            if status == reqwest::StatusCode::UNAUTHORIZED {
-                return Err(
-                    "Invalid or expired oauth_token (HTTP 401). Copy a fresh oauth_token cookie from soundcloud.com."
-                        .to_string(),
-                );
-            }
-            if status == reqwest::StatusCode::FORBIDDEN {
-                return Err(
-                    "SoundCloud rejected the request (HTTP 403). Check your proxy/network or copy a fresh oauth_token cookie."
-                        .to_string(),
-                );
-            }
-            return Err(format!("SoundCloud /me validation failed with HTTP {status}"));
+        let resp = req.send().await.map_err(|e| {
+            let safe_err = crate::settings::redact_credentials_in_text(&e.to_string());
+            GetMeError::Recoverable(format!("SoundCloud /me network/proxy error: {safe_err}"))
+        })?;
+
+        let status = resp.status();
+        let content_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string());
+        let has_datadome_header = resp.headers().keys().any(|k| {
+            let name = k.as_str().to_ascii_lowercase();
+            name == "x-datadome" || name == "x-dd-b"
+        });
+        let body = resp.text().await.map_err(|e| {
+            let safe_err = crate::settings::redact_credentials_in_text(&e.to_string());
+            GetMeError::Recoverable(format!("Failed to read SoundCloud /me response: {safe_err}"))
+        })?;
+
+        Ok((status, content_type, has_datadome_header, body))
+    }
+
+    pub async fn get_me_checked(&self, oauth_token: &str) -> Result<serde_json::Value, GetMeError> {
+        let client_id = self.get_client_id().await;
+        let (status, content_type, has_dd_header, body) =
+            self.send_me_once(&client_id, oauth_token).await?;
+
+        if status.is_success() {
+            return classify_me_response(
+                status,
+                content_type.as_deref(),
+                has_dd_header,
+                &body,
+                false,
+            );
         }
 
-        resp.json()
+        if status == reqwest::StatusCode::UNAUTHORIZED {
+            log::warn!(
+                "SoundCloud /me returned HTTP 401; force-refreshing client_id before confirming session validity"
+            );
+            if is_html_body(content_type.as_deref(), &body)
+                || is_datadome_response(status, content_type.as_deref(), has_dd_header, &body)
+            {
+                let _ = self.refresh_datadome_cookie().await;
+            }
+
+            let fresh_client_id = self.refresh_client_id().await.map_err(|e| {
+                GetMeError::Recoverable(format!(
+                    "Could not refresh client_id to verify HTTP 401: {}",
+                    crate::settings::redact_credentials_in_text(&e)
+                ))
+            })?;
+
+            let (retry_status, retry_ct, retry_dd, retry_body) =
+                self.send_me_once(&fresh_client_id, oauth_token).await?;
+            return classify_me_response(
+                retry_status,
+                retry_ct.as_deref(),
+                retry_dd,
+                &retry_body,
+                true,
+            );
+        }
+
+        if status == reqwest::StatusCode::FORBIDDEN
+            && !is_datadome_response(status, content_type.as_deref(), has_dd_header, &body)
+            && let Ok(fresh_client_id) = self.refresh_client_id().await
+        {
+            let (retry_status, retry_ct, retry_dd, retry_body) =
+                self.send_me_once(&fresh_client_id, oauth_token).await?;
+            return classify_me_response(
+                retry_status,
+                retry_ct.as_deref(),
+                retry_dd,
+                &retry_body,
+                true,
+            );
+        }
+
+        classify_me_response(
+            status,
+            content_type.as_deref(),
+            has_dd_header,
+            &body,
+            false,
+        )
+    }
+
+    pub async fn get_me(&self, oauth_token: &str) -> Result<serde_json::Value, String> {
+        self.get_me_checked(oauth_token)
             .await
-            .map_err(|e| format!("Failed to parse user profile: {e}"))
+            .map_err(|e| e.to_string())
     }
 
     async fn execute_json_with_datadome_retry(
@@ -2422,5 +2628,104 @@ mod tests {
         assert_eq!(cache.len(), 2);
         assert_eq!(cache.get(&1).map(|(v, _)| *v), Some(11));
         assert_eq!(cache.get(&2).map(|(v, _)| *v), Some(20));
+    }
+
+    #[test]
+    fn test_is_html_body_and_datadome_detection() {
+        assert!(is_html_body(Some("text/html; charset=utf-8"), "{}"));
+        assert!(is_html_body(None, "  <!DOCTYPE html><html></html>"));
+        assert!(!is_html_body(Some("application/json"), "{\"id\":1}"));
+
+        assert!(is_datadome_response(
+            reqwest::StatusCode::FORBIDDEN,
+            Some("application/json"),
+            true,
+            "{}"
+        ));
+        assert!(is_datadome_response(
+            reqwest::StatusCode::FORBIDDEN,
+            Some("text/html"),
+            false,
+            "<html>captcha</html>"
+        ));
+        assert!(is_datadome_response(
+            reqwest::StatusCode::OK,
+            Some("text/html"),
+            false,
+            "<script src=\"https://geo.captcha-delivery.com/captcha/\"></script>"
+        ));
+        assert!(!is_datadome_response(
+            reqwest::StatusCode::UNAUTHORIZED,
+            Some("application/json"),
+            false,
+            "{\"error\":\"invalid_token\"}"
+        ));
+    }
+
+    #[test]
+    fn test_classify_me_response_protects_against_transient_and_datadome_errors() {
+        let valid = classify_me_response(
+            reqwest::StatusCode::OK,
+            Some("application/json"),
+            false,
+            "{\"id\":42,\"username\":\"tester\"}",
+            false,
+        );
+        assert!(valid.is_ok());
+
+        let html_200 = classify_me_response(
+            reqwest::StatusCode::OK,
+            Some("text/html"),
+            false,
+            "<!doctype html><html>blocked</html>",
+            false,
+        );
+        assert!(matches!(html_200, Err(GetMeError::Recoverable(_))));
+
+        for status in [
+            reqwest::StatusCode::FORBIDDEN,
+            reqwest::StatusCode::PROXY_AUTHENTICATION_REQUIRED,
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            reqwest::StatusCode::BAD_GATEWAY,
+        ] {
+            let res = classify_me_response(status, Some("application/json"), false, "{}", true);
+            assert!(matches!(res, Err(GetMeError::Recoverable(_))));
+        }
+
+        let unverified_401 = classify_me_response(
+            reqwest::StatusCode::UNAUTHORIZED,
+            Some("application/json"),
+            false,
+            "{}",
+            false,
+        );
+        assert!(matches!(unverified_401, Err(GetMeError::Recoverable(_))));
+
+        let html_401 = classify_me_response(
+            reqwest::StatusCode::UNAUTHORIZED,
+            Some("text/html"),
+            false,
+            "<html>denied</html>",
+            true,
+        );
+        assert!(matches!(html_401, Err(GetMeError::Recoverable(_))));
+
+        let dd_401 = classify_me_response(
+            reqwest::StatusCode::UNAUTHORIZED,
+            Some("application/json"),
+            true,
+            "{}",
+            true,
+        );
+        assert!(matches!(dd_401, Err(GetMeError::Recoverable(_))));
+
+        let confirmed_401 = classify_me_response(
+            reqwest::StatusCode::UNAUTHORIZED,
+            Some("application/json"),
+            false,
+            "{\"error\":\"unauthorized\"}",
+            true,
+        );
+        assert!(matches!(confirmed_401, Err(GetMeError::Unauthorized(_))));
     }
 }

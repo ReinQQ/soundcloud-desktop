@@ -60,6 +60,9 @@ class App {
   private init(): void {
     this.settingsModal = new SettingsModal((updatedSettings) => {
       this.titlebar.updateSettings(updatedSettings);
+      if (this.accountBar.hasConnectionError()) {
+        void this.accountBar.refreshUser(true);
+      }
     });
 
     this.signInModal = new SignInModal();
@@ -143,9 +146,11 @@ class App {
 
     onAuthUpdated(async () => {
       const user = await this.accountBar.refreshUser(false);
-      LikesStore.getInstance().clear();
-      if (user) {
-        await LikesStore.getInstance().init(true);
+      if (!this.accountBar.hasConnectionError()) {
+        LikesStore.getInstance().clear();
+        if (user) {
+          await LikesStore.getInstance().init(true);
+        }
       }
       this.refreshCurrentView();
     });

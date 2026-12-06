@@ -147,28 +147,45 @@ impl AppSettings {
     }
 
     pub fn load_from_path(path: &Path) -> Self {
-        if !path.exists() {
-            let defaults = Self::default();
-            let _ = Self::save_to_path(path, &defaults);
-            return defaults;
-        }
+        let mut last_err: Option<std::io::Error> = None;
 
-        match fs::read_to_string(path) {
-            Ok(content) => match serde_json::from_str::<AppSettings>(&content) {
-                Ok(mut settings) => {
-                    settings.discord_app_id = DISCORD_APP_ID.to_string();
-                    settings
+        for attempt in 0..3 {
+            match fs::read_to_string(path) {
+                Ok(content) => {
+                    let clean_content = content.trim_start_matches('\u{feff}');
+                    return match serde_json::from_str::<AppSettings>(clean_content) {
+                        Ok(mut settings) => {
+                            settings.discord_app_id = DISCORD_APP_ID.to_string();
+                            settings
+                        }
+                        Err(err) => {
+                            log::warn!(
+                                "Failed to parse {path:?}: {err}. Falling back to defaults without overwriting file."
+                            );
+                            Self::default()
+                        }
+                    };
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    let defaults = Self::default();
+                    let _ = Self::save_to_path(path, &defaults);
+                    return defaults;
                 }
                 Err(err) => {
-                    log::warn!("Failed to parse {path:?}: {err}. Falling back to defaults.");
-                    Self::default()
+                    last_err = Some(err);
+                    if attempt < 2 {
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                    }
                 }
-            },
-            Err(err) => {
-                log::warn!("Failed to read {path:?}: {err}. Falling back to defaults.");
-                Self::default()
             }
         }
+
+        if let Some(err) = last_err {
+            log::warn!(
+                "Failed to read {path:?}: {err}. Falling back to defaults without overwriting file."
+            );
+        }
+        Self::default()
     }
 
     pub fn save_to_path(path: &Path, settings: &AppSettings) -> Result<(), String> {
@@ -199,12 +216,32 @@ impl AppSettings {
             return Err(format!("Failed to write temporary settings file: {e}"));
         }
 
-        if let Err(e) = fs::rename(&tmp_path, path) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(format!("Failed to atomically persist settings to {path:?}: {e}"));
+        let mut rename_err: Option<std::io::Error> = None;
+        for attempt in 0..3 {
+            match fs::rename(&tmp_path, path) {
+                Ok(()) => return Ok(()),
+                Err(err)
+                    if attempt < 2
+                        && matches!(
+                            err.kind(),
+                            std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::WouldBlock
+                        ) =>
+                {
+                    rename_err = Some(err);
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(err) => {
+                    rename_err = Some(err);
+                    break;
+                }
+            }
         }
 
-        Ok(())
+        let _ = fs::remove_file(&tmp_path);
+        let err_msg = rename_err
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "unknown rename error".to_string());
+        Err(format!("Failed to atomically persist settings to {path:?}: {err_msg}"))
     }
 
     pub fn save<R: Runtime>(&self, app: &AppHandle<R>) -> Result<(), String> {
@@ -311,6 +348,39 @@ mod tests {
         AppSettings::save_to_path(&path, &s).expect("atomic save should succeed");
         let loaded = AppSettings::load_from_path(&path);
         assert_eq!(loaded.oauth_token.as_deref(), Some("2-test-token-123"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_load_from_path_does_not_overwrite_corrupt_file() {
+        let dir = std::env::temp_dir().join(format!("scdesktop_corrupt_test_{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("settings.json");
+        let raw_corrupt = "{not valid json, oauth_token: 2-keep-me";
+        fs::write(&path, raw_corrupt).expect("write corrupt settings");
+
+        let loaded = AppSettings::load_from_path(&path);
+        assert_eq!(loaded.oauth_token, None);
+
+        let after = fs::read_to_string(&path).expect("file should still exist untouched");
+        assert_eq!(after, raw_corrupt);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_load_from_path_strips_utf8_bom_and_save_has_no_bom() {
+        let dir = std::env::temp_dir().join(format!("scdesktop_bom_test_{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("settings.json");
+        let with_bom = "\u{feff}{\"oauth_token\":\"2-bom-token\"}";
+        fs::write(&path, with_bom.as_bytes()).expect("write BOM settings");
+
+        let loaded = AppSettings::load_from_path(&path);
+        assert_eq!(loaded.oauth_token.as_deref(), Some("2-bom-token"));
+
+        AppSettings::save_to_path(&path, &loaded).expect("save without BOM");
+        let saved_bytes = fs::read(&path).expect("read saved bytes");
+        assert!(!saved_bytes.starts_with(&[0xEF, 0xBB, 0xBF]));
         let _ = fs::remove_dir_all(&dir);
     }
 }

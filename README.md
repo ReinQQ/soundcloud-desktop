@@ -8,7 +8,7 @@ Pure native Rust desktop client for SoundCloud built with `iced 0.14.0` (`wgpu`)
 - **`crates/sc-audio`**: Low-latency pure-Rust audio engine using `symphonia` (`mp3`, `aac`, `isomp4`, `opt-simd`), `cpal`, and lock-free `ringbuf`. Supports Progressive MP3, HLS MP3, and HLS fMP4/AAC with bounded `.m3u8` parsing, lookahead prefetch, accurate seeking, expired signed-URL recovery, `AltBufferedSource` instant in-memory seeking for `ALT` tracks, and zero-CPU pause gating.
 - **`crates/sc-ui`**: Frameless native desktop GUI (`soundcloud-desktop.exe`) using `iced 0.14.0` (`wgpu` default, optional `renderer-tiny-skia`), embedded `Unbounded` + `JetBrains Mono` fonts, tiered LRU artwork caching (`96` / `256` / `500` px), GPU `canvas` waveform scrubber with comment pins, ambient cover glow, native Windows 11 DWM rounded corners & themed border, Windows SMTC (`souvlaki`), and system tray (`tray-icon`).
 
-## Features (`v0.3.1`)
+## Features (`v0.3.0`)
 
 - **Themes, Typography & Motion:** True `#000000` **`AMOLED`** (including modals, popovers, toasts, and queue drawer) and **`Dark Gray`** themes, `Unbounded` + `JetBrains Mono` typography, smooth gated motion animations that drop to **0 Hz / ~0% idle CPU** when paused, settled, or hidden in tray, and native Windows 11 DWM rounded corners with a theme-matched border.
 - **Playback & Queue:** Progressive MP3, HLS MP3, and HLS fMP4/AAC playback, shuffle/repeat, volume & mute, output device selection (`cpal`), interactive audio-reactive waveform scrubber, and clipped slide-out Queue Drawer.
@@ -50,7 +50,7 @@ cargo build --release -p sc-ui --locked
 
 Output binary: `target/release/soundcloud-desktop.exe`.
 
-Tagging `v*` (e.g. `v0.3.1`) triggers [`.github/workflows/release.yml`](.github/workflows/release.yml) to lint, test, build the Windows x64 binary, fetch and SHA-256-verify official `yt-dlp.exe`, package the portable `.zip` archive, generate `SHA256SUMS.txt`, and publish the GitHub Release.
+Tagging `v*` (e.g. `v0.3.0`) triggers [`.github/workflows/release.yml`](.github/workflows/release.yml) to lint, test, build the Windows x64 binary, fetch and SHA-256-verify official `yt-dlp.exe`, package the portable `.zip` archive, generate `SHA256SUMS.txt`, and publish the GitHub Release.
 
 ## License
 

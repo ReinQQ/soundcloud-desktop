@@ -1,0 +1,32 @@
+[package]
+name = "sc-audio"
+description = "Pure-Rust low-latency SoundCloud audio engine (symphonia + cpal + ringbuf)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+bytes.workspace = true
+cpal.workspace = true
+futures.workspace = true
+reqwest = { workspace = true, features = ["socks", "stream"] }
+ringbuf.workspace = true
+sc-core = { path = "../sc-core" }
+serde.workspace = true
+symphonia = { workspace = true, features = ["mp3", "aac", "isomp4", "opt-simd"] }
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time"] }
+tokio-util = { workspace = true, features = ["rt"] }
+tracing.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"] }

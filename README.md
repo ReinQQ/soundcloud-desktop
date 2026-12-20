@@ -1,76 +1,56 @@
-# SoundCloud Desktop (`v0.2.4`)
+# SoundCloud Desktop (`v0.3.0`)
 
-Standalone native desktop client for SoundCloud built with **Tauri v2**, **Rust** (`api-v2.soundcloud.com`, `ProxyBridge`, `MediaRelay`, Discord Rich Presence), and **Vite + Vanilla TypeScript + `hls.js`** (`src/` -> `dist/`).
+Pure native Rust desktop client for SoundCloud built with `iced 0.14.0` (`wgpu`), `symphonia`, `cpal`, and `reqwest` — **zero WebView2** and **zero Node.js runtime**.
 
 ## Architecture
 
-- **Backend (Rust / Tauri v2):** Communicates directly with SoundCloud API v2 (`api-v2.soundcloud.com`), caches extracted `client_id` values across launches, relays media segments and Widevine manifests via local `MediaRelay`, tunnels authenticated `HTTP`/`HTTPS`/`SOCKS4`/`SOCKS5` proxies through local loopback `ProxyBridge`, drives Discord Rich Presence over local IPC, and manages tray controls, settings, and signed updates.
-- **Frontend (Vite / Vanilla TypeScript / `hls.js`):** Renders native views in `src/` with browser history navigation (`pushState` / mouse Back & Forward), HTML5 `<audio>` + `hls.js` stream playback, real-time active equalizer indicators, and local like/queue state.
+- **`crates/sc-core`**: SoundCloud API v2 client (`client_id` extraction, single-flight stream resolution, DataDome detection, `get_me_checked`), atomic `settings.json` persistence, multi-protocol proxy validation & credential redaction, bounded LRU + disk media/waveform cache, Discord Rich Presence IPC worker, opt-in `yt-dlp` fallback resolver & SHA-256-verified updater, safe legacy artifact cleanup, and GitHub Releases update checker.
+- **`crates/sc-audio`**: Low-latency pure-Rust audio engine using `symphonia` (`mp3`, `aac`, `isomp4`, `opt-simd`), `cpal`, and lock-free `ringbuf`. Supports Progressive MP3, HLS MP3, and HLS fMP4/AAC with bounded `.m3u8` parsing, lookahead prefetch, accurate seeking, expired signed-URL recovery, `AltBufferedSource` instant in-memory seeking for `ALT` tracks, and zero-CPU pause gating.
+- **`crates/sc-ui`**: Frameless native desktop GUI (`soundcloud-desktop.exe`) using `iced 0.14.0` (`wgpu` default, optional `renderer-tiny-skia`), embedded `Unbounded` + `JetBrains Mono` fonts, tiered LRU artwork caching (`96` / `256` / `500` px), GPU `canvas` waveform scrubber with comment pins, ambient cover glow, native Windows 11 DWM rounded corners & themed border, Windows SMTC (`souvlaki`), and system tray (`tray-icon`).
 
-## Key Features (`v0.2.4`)
+## Features (`v0.3.0`)
 
-- **Playback & Media Pipeline:** Direct stream resolution with cached `client_id` and OAuth fallback, progressive MP3 and HLS streaming via `hls.js` / HTML5 `<audio>` (including Widevine DRM playback and `MediaRelay`), interactive queue drawer, shuffle/repeat modes, and volume popup control.
-- **Navigation & Views:**
-  - Floating sidebar navigation (`Home`, `Feed`, `Library`, `Likes`, `Playlists`).
-  - Top-header search bar (`Ctrl+K`) with instant navigation and `All`, `Tracks`, `Playlists`, and `Users` tabs.
-  - Dedicated `TrackDetailView` displaying artwork, metadata, tags, clickable `@ m:ss` timestamped comments, and comment posting.
-  - Artist & user profile views with follow/unfollow toggles, verified badges, location/bio metadata, tracks/playlists/likes tabs, and inline own-profile editing (avatar, banner, display name, city, country, bio).
-- **Playlists:** Create public or private playlists, add tracks to playlists from any view or dock control, load full paginated created and liked playlists, and play system playlists (including *More of what you like* URNs).
-- **Networking, Auth & Integrations:** Multi-protocol proxy support (`HTTP`, `HTTPS`, `SOCKS4`, `SOCKS5`) with local `ProxyBridge` for authenticated upstreams, streamlined `oauth_token` authentication (with an experimental embedded WebView2 window fallback), Discord Rich Presence (`ActivityType::Listening` with live timestamps that automatically clears when paused), system tray integration, theme switching, and signed auto-updates via GitHub Releases (`latest.json`).
+- **Themes, Typography & Motion:** True `#000000` **`AMOLED`** (including modals, popovers, toasts, and queue drawer) and **`Dark Gray`** themes, `Unbounded` + `JetBrains Mono` typography, smooth gated motion animations that drop to **0 Hz / ~0% idle CPU** when paused, settled, or hidden in tray, and native Windows 11 DWM rounded corners with a theme-matched border.
+- **Playback & Queue:** Progressive MP3, HLS MP3, and HLS fMP4/AAC playback, shuffle/repeat, volume & mute, output device selection (`cpal`), interactive audio-reactive waveform scrubber, and clipped slide-out Queue Drawer.
+- **Navigation & Views:** `Home` discover shelves (with cover hydration for stub playlists), paginated `Feed`, `Library` (`Likes` / `Playlists`), `Search` (`Ctrl+K`) with `Tracks` / `Playlists` / `Artists` tabs, `CollectionDetailView` (`Play All` / `Shuffle`), `TrackDetailView` (stats, tags, waveform comment pins, comment composer), and `ProfileView` (`Follow / Following`, inline `Edit Profile` with local avatar/banner picker).
+- **Navigation History & Shortcuts:** `Back`/`Forward` (`XButton1`/`XButton2`, `Alt+Left`/`Alt+Right`), `Ctrl+K` (Search), `Ctrl+,` (Settings), `Space` (Play/Pause when unfocused), `Left`/`Right` (seek ±5s), `Up`/`Down` (volume ±5%), `Esc` (close overlay).
+- **Playlists:** Add tracks from any view, queue, or player dock; search filter, already-included checkmarks, and inline `+ New Playlist` creation.
+- **Multi-Protocol Proxy & Privacy:** `HTTP`, `HTTPS`, `SOCKS4`/`SOCKS4A`, `SOCKS5`/`SOCKS5H` proxy routing (including special characters in passwords) with live 3-step `Test Proxy` verification, hot reload without restart, credential redaction across UI/logs, and a capped rotating redacted log file at `%LOCALAPPDATA%\io.github.reinqq.soundcloud\app.log`.
+- **Desktop Integrations & Upgrade Cleanup:** Discord Rich Presence (`ActivityType::Listening`, clears immediately on pause/stop/exit), Windows SMTC media keys, minimize-to-tray close interception with clean `Quit` teardown, GitHub Releases update indicator, and automatic safe cleanup of legacy v0.1.x–v0.2.x WebView2/Widevine/staging files on startup (preserving `settings.json`, `yt-dlp.exe`, `app.log`, and `.v2.json` caches).
 
-## Authentication / How to Sign In
+## Authentication (`oauth_token`)
 
-SoundCloud and Google OAuth actively block embedded WebView2 login windows (typically showing `Something unexpected happened. Please try again.` or `Sorry, there was a problem connecting to Google`), especially when routing through proxies or clean embedded browser profiles.
+1. Sign in to `https://soundcloud.com` in your desktop browser.
+2. Open Developer Tools (`F12`) → **Application** (or **Storage**) → **Cookies** → `https://soundcloud.com`.
+3. Copy the `oauth_token` cookie value (`HttpOnly`).
+4. Click **Sign In** in the titlebar, paste `oauth_token`, and click **Connect**.
 
-Because of this, **connecting with your `oauth_token` cookie from a regular desktop browser is the primary and recommended way to sign in**:
+Tokens are verified against `/me`, persisted atomically to `settings.json`, and cleared only on a confirmed explicit HTTP 401 after refreshing `client_id` — never on proxy, network, 403/DataDome, 407, 429, or 5xx errors.
 
-1. Click **Sign In** in the top-right bar (or open **Settings → Account**) and click **Open SoundCloud in Browser** — or open `https://soundcloud.com` directly in Chrome, Edge, Firefox, or another desktop browser.
-2. Sign in to SoundCloud as usual (Google, Apple, or email/password).
-3. Press **F12** to open Developer Tools → go to **Application** (or **Storage** in Firefox) → **Cookies** → `https://soundcloud.com`.
-   - *Note:* `oauth_token` is an `HttpOnly` cookie, so it must be copied from Developer Tools rather than `document.cookie`.
-4. Copy the value of **`oauth_token`**, paste it into the **Sign In** dialog (or **Settings → Account**), and click **Connect**.
+### Optional `datadome` Cookie (Playlist Edits Over Datacenter Proxies)
 
-The app validates the token against `/me`, persists it atomically to `settings.json`, and immediately refreshes your account bar, `Home`, `Feed`, `Library`, `Likes`, and `Playlists` without requiring a restart. An experimental embedded WebView2 login button remains available as a secondary fallback.
+If likes, comments, or playlist edits return `HTTP 403 DataDome` (common on datacenter proxy exit IPs), copy the `datadome` cookie value from your browser (`F12` → **Cookies** → `https://soundcloud.com`) and paste it into **Settings → Advanced (DataDome cookie)**. Prefixes like `datadome=`, quotes, and trailing `;` attributes are normalized automatically.
 
-## Requirements
+## Widevine DRM & Optional `yt-dlp` Fallback
 
-- Node.js 18+
-- Rust 1.90+
-- WebView2 runtime (Windows)
+SoundCloud Go+ / Widevine DRM-encrypted tracks (`SAMPLE-AES` / `ctr-encrypted-hls` / `cbc-encrypted-hls`) cannot be decrypted natively. By default, they are skipped cleanly with a `DRM` badge and one-click **Open in browser**.
 
-## Development & Verification
+For confirmed `WidevineDrm` tracks only (never `RegionBlocked` or `Go+`), Windows builds include an opt-in audio-only fallback powered by official [`yt-dlp`](https://github.com/yt-dlp/yt-dlp) (Unlicense). Release archives bundle SHA-256-verified `yt-dlp.exe` alongside `soundcloud-desktop.exe` (never committed to git), and you can toggle, download, or update it anytime inside **Settings → PLAYBACK** (verified via official GitHub `SHA2-256SUMS` before atomic install). When active, playback routes through your configured proxy, shows a muted **`ALT`** badge, and caches the track in memory for instant seeking.
 
-Install dependencies and build the frontend:
+## Build & Verify
 
-```bash
-npm install
-npm run build
+Requirements: Rust 1.92+ (Windows x64 recommended; no Node.js or WebView2 required).
+
+```powershell
+cargo check --workspace --all-targets
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo build --release -p sc-ui --locked
 ```
 
-Run the desktop app in development mode:
+Output binary: `target/release/soundcloud-desktop.exe`.
 
-```bash
-npx tauri dev
-```
-
-Verify Rust backend compilation, linting, and tests:
-
-```bash
-cargo check --manifest-path src-tauri/Cargo.toml
-cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
-cargo test --manifest-path src-tauri/Cargo.toml
-```
-
-## Production & Release
-
-Create a local production installer build:
-
-```bash
-npm run build
-npx tauri build
-```
-
-Pushing a version tag (for example `v0.2.4`) triggers [`.github/workflows/release.yml`](.github/workflows/release.yml) to build the Windows NSIS installer, generate cryptographic updater signatures, and publish `latest.json` alongside release artifacts on GitHub Releases.
+Tagging `v*` (e.g. `v0.3.0`) triggers [`.github/workflows/release.yml`](.github/workflows/release.yml) to lint, test, build the Windows x64 binary, fetch and SHA-256-verify official `yt-dlp.exe`, package the portable `.zip` archive, generate `SHA256SUMS.txt`, and publish the GitHub Release.
 
 ## License
 

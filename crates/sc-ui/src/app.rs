@@ -1,0 +1,4937 @@
+//! Root `iced 0.14` application state, navigation history, monotonic request guards,
+//! async `sc-core` / `sc-audio` orchestration, Discord RPC, SMTC, and system tray.
+
+use crate::artwork::{fetch_and_decode_artwork, ArtworkStore, DecodedArtwork, DIM_CARD, DIM_HERO, DIM_ROW};
+use crate::canvas_widgets;
+use crate::models::{
+    encode_image_data_url, hydrate_shelf_playlist_artwork, parse_comment, parse_discover_shelves,
+    parse_playlist, parse_search_results, parse_stream_page, parse_track, parse_track_detail,
+    parse_user_profile, parse_user_profile_detail, rewrite_proxy_scheme, DiscoverShelf,
+    SearchResults, UiComment, UiPlaylist, UiTrack, UiTrackDetail, UiUserProfileDetail, UserProfile,
+    MAX_PROFILE_IMAGE_BYTES,
+};
+use crate::motion::{MotionState, TAB_SLIDE_DURATION};
+use crate::native::{self, NativeEvent, NativeIntegration, SmtcState, SmtcUpdate};
+use crate::theme::{self, AppPalette, FONT_UI};
+use crate::views::{
+    home, library, modals, player_dock, profile, queue_drawer, search, sidebar, titlebar,
+    track_detail,
+};
+use iced::futures::channel::mpsc::Sender;
+use iced::futures::SinkExt;
+use iced::keyboard::{self, key, Key};
+use iced::mouse;
+use iced::widget::image::Handle as ImageHandle;
+use iced::widget::operation;
+use iced::{event, window, Element, Event, Length, Size, Subscription, Task, Theme};
+use sc_audio::{
+    list_output_devices, AudioEngine, PlayerCommand, PlayerEvent, PlayerSnapshot, PlayerState,
+    RepeatMode, TrackInfo,
+};
+use sc_core::{
+    cleanup_legacy_artifacts, default_config_dir, default_local_data_dir, default_settings_path,
+    download_or_update_ytdlp, is_allowed_release_url, normalize_datadome_cookie,
+    normalize_oauth_token, preserve_server_managed_fields, probe_ytdlp,
+    redact_credentials_in_text, validate_proxy_url, AppSettings, DiscordRpcHandle, GetMeError,
+    MediaCache, MediaCacheConfig, ProfileUpdateFields, ProxyTestDetails, SoundCloudClient,
+    StreamUnavailableReason, ThemeMode, TrackPayload, UpdateInfo, YtdlpStatus,
+};
+
+fn is_datadome_error(msg: &str) -> bool {
+    msg.to_ascii_lowercase().contains("datadome")
+}
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
+use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
+
+fn proxy_scheme_index(proxy_url: &str) -> f32 {
+    let scheme = proxy_url
+        .trim()
+        .split_once("://")
+        .map(|(s, _)| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    match scheme.as_str() {
+        "http" => 0.0,
+        "https" => 1.0,
+        "socks4" | "socks4a" => 2.0,
+        _ => 3.0,
+    }
+}
+
+const DEFAULT_AMBIENT_RGB: [f32; 3] = [0.55, 0.14, 0.19];
+const SEARCH_DEBOUNCE_MS: u64 = 260;
+const TOAST_TTL_SECS: u64 = 6;
+const DRM_SKIP_TOAST_MS: u64 = 2500;
+const MAX_DRM_AUTO_SKIPS: u32 = 5;
+const MAX_ARTWORK_BATCH: usize = 64;
+const MAX_HISTORY_LEN: usize = 64;
+const APP_ICON_PNG: &[u8] = include_bytes!("../assets/icons/icon-128.png");
+
+fn reset_track_progress(
+    snapshot: &mut PlayerSnapshot,
+    waveform_track_id: &mut Option<u64>,
+    waveform_peaks: &mut Vec<f32>,
+) {
+    snapshot.position = Duration::ZERO;
+    snapshot.duration = Duration::ZERO;
+    snapshot.is_alt_source = false;
+    snapshot.alt_label = None;
+    *waveform_track_id = None;
+    waveform_peaks.clear();
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DrmSkipDecision {
+    SkipNext { new_streak: u32 },
+    StopBlocked,
+}
+
+fn is_stale_track_event(
+    event_track_id: u64,
+    pending_play_track_id: Option<u64>,
+    auth_track_id: Option<u64>,
+) -> bool {
+    if let Some(expected_id) = pending_play_track_id {
+        return event_track_id != expected_id;
+    }
+    matches!(auth_track_id, Some(active_id) if active_id != event_track_id)
+}
+
+fn decide_drm_skip(
+    current_streak: u32,
+    queue_len: usize,
+    current_index: Option<usize>,
+    shuffle: bool,
+    repeat: RepeatMode,
+) -> DrmSkipDecision {
+    let has_next = match (queue_len, current_index) {
+        (0 | 1, _) => false,
+        (len, Some(idx)) => {
+            shuffle || idx + 1 < len || matches!(repeat, RepeatMode::All | RepeatMode::One)
+        }
+        _ => false,
+    };
+    if has_next && current_streak < MAX_DRM_AUTO_SKIPS {
+        DrmSkipDecision::SkipNext {
+            new_streak: current_streak.saturating_add(1),
+        }
+    } else {
+        DrmSkipDecision::StopBlocked
+    }
+}
+
+/// Primary navigation routes inside the floating main stage.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NavRoute {
+    /// Discover algorithmic/editorial shelves.
+    Home,
+    /// Authenticated user's chronological feed.
+    Feed,
+    /// Library overview (`Liked Tracks` / `Playlists`).
+    Library,
+    /// Shortcut into Library -> Likes.
+    Likes,
+    /// Shortcut into Library -> Playlists.
+    Playlists,
+    /// Search results view.
+    Search,
+    /// Opened playlist or system-playlist detail.
+    PlaylistDetail(String),
+    /// Opened track detail view with interactive waveform comment pins.
+    TrackDetail(u64),
+    /// Opened user/artist profile view.
+    Profile(u64),
+}
+
+/// Active tab inside [`NavRoute::Search`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchTab {
+    /// Matching tracks.
+    Tracks,
+    /// Matching playlists.
+    Playlists,
+    /// Matching artists.
+    Artists,
+}
+
+/// Active tab inside Library.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LibraryTab {
+    /// Liked tracks list.
+    Likes,
+    /// User and liked playlists grid.
+    Playlists,
+}
+
+/// Active tab inside [`NavRoute::Profile`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProfileTab {
+    /// Uploaded tracks.
+    Tracks,
+    /// Created playlists.
+    Playlists,
+    /// Liked tracks.
+    Likes,
+}
+
+/// Modal dialog currently displayed over the workspace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActiveModal {
+    /// `oauth_token` sign-in and account card.
+    SignIn,
+    /// Theme, proxy, Discord RPC, audio device, tray, and DataDome settings.
+    Settings,
+    /// Pick or create a playlist to add a track to.
+    AddToPlaylist(u64),
+    /// Edit own SoundCloud profile metadata, avatar, and banner.
+    EditProfile,
+}
+
+/// Non-blocking floating toast notification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToastNotice {
+    /// Human-readable message.
+    pub message: String,
+    /// Optional external HTTPS SoundCloud URL opened on click.
+    pub action_url: Option<String>,
+    /// Amber lock styling for DRM notices.
+    pub is_drm: bool,
+    /// Red accent styling for errors.
+    pub is_error: bool,
+    /// When `true`, renders a compact `Settings` button jumping directly to `Settings -> Advanced`.
+    pub open_settings_advanced: bool,
+}
+
+/// Picked local image awaiting profile upload.
+#[derive(Clone)]
+pub struct PickedImage {
+    /// Base64 data URL payload for SoundCloud API upload.
+    pub data_url: String,
+    /// Live decoded preview image handle (bounded to 256px max dimension).
+    pub preview: ImageHandle,
+}
+
+impl std::fmt::Debug for PickedImage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PickedImage")
+            .field("data_url_len", &self.data_url.len())
+            .finish()
+    }
+}
+
+/// Cloneable application messages processed by [`ScApp::update`].
+#[derive(Debug, Clone)]
+pub enum Message {
+    /// No-op completion sentinel for fire-and-forget async tasks.
+    Noop,
+    // Window & native lifecycle
+    /// First window finished opening; initialize tray and fetch HWND for SMTC.
+    WindowOpened(window::Id),
+    /// Window resized so responsive multi-row card grids reflow cleanly.
+    WindowResized(Size),
+    /// Win32 `HWND` extracted for SMTC and `minimize_to_tray` hide/restore.
+    WindowHandleReady(Option<isize>),
+    /// Starts dragging the frameless window.
+    DragWindow,
+    /// Minimizes the window to taskbar.
+    MinimizeWindow,
+    /// Toggles maximize/restore.
+    ToggleMaximize,
+    /// Intercepts close button / `Alt+F4` (`minimize_to_tray` aware).
+    CloseWindow,
+    /// Explicit application quit with audio/Discord/SMTC/tray teardown.
+    QuitApp,
+    /// Event received from system tray or hardware SMTC media keys.
+    NativeEvent(NativeEvent),
+    /// Global UI event captured for hotkeys and mouse Back/Forward buttons.
+    GlobalEvent(Event),
+
+    // Navigation & overlays
+    /// Switches the main stage route and records Back history.
+    Navigate(NavRoute),
+    /// Navigates backward in history (`Alt+Left` / `XButton1`).
+    NavigateBack,
+    /// Navigates forward in history (`Alt+Right` / `XButton2`).
+    NavigateForward,
+    /// Tracks hovered discover card key.
+    CardHovered(Option<String>),
+    /// Toggles the right-hand Queue Drawer.
+    ToggleQueueDrawer,
+    /// Toggles the top-right account popover menu.
+    ToggleAccountMenu,
+    /// Closes the top-right account popover menu.
+    CloseAccountMenu,
+    /// Opens the Sign-In modal.
+    OpenSignIn,
+    /// Opens the Settings modal (`Ctrl+,` or gear icon).
+    OpenSettings,
+    /// Opens the Settings modal with the Advanced DataDome section expanded.
+    OpenSettingsAdvanced,
+    /// Opens the Add-to-Playlist modal for a track.
+    OpenAddToPlaylist(u64),
+    /// Opens the Edit Profile modal for the signed-in user.
+    OpenEditProfile,
+    /// Closes any active modal.
+    CloseModal,
+
+    // Discover, feed, library, playlist
+    /// Reloads Discover shelves.
+    RefreshDiscover,
+    /// Scrolls a Discover horizontal shelf strip left or right.
+    ScrollShelf {
+        /// Shelf index in `discover_shelves`.
+        index: usize,
+        /// Horizontal pixel delta (`negative` = left, `positive` = right).
+        delta_x: f32,
+    },
+    /// Discover response arrived.
+    DiscoverLoaded {
+        /// Auth epoch guarding against stale cross-account responses.
+        auth_epoch: u64,
+        /// Parsed shelves or error message.
+        result: Result<Vec<DiscoverShelf>, String>,
+    },
+    /// Reloads Feed from page 1.
+    RefreshFeed,
+    /// Loads the next Feed page using `feed_next_href`.
+    LoadMoreFeed,
+    /// Feed page response arrived.
+    FeedPageLoaded {
+        /// Auth epoch guarding against stale cross-account responses.
+        auth_epoch: u64,
+        /// Monotonic feed sequence guarding against overlapping refresh/pagination.
+        seq: u64,
+        /// Whether to append instead of replace existing feed tracks.
+        append: bool,
+        /// Parsed tracks + optional `next_href` or error message.
+        result: Result<(Vec<UiTrack>, Option<String>), String>,
+    },
+    /// Reloads Library likes and playlists.
+    RefreshLibrary,
+    /// Library response arrived.
+    LibraryLoaded {
+        /// Auth epoch guarding against stale cross-account responses.
+        auth_epoch: u64,
+        /// Parsed likes and playlists or error message.
+        result: Result<(Vec<UiTrack>, Vec<UiPlaylist>), String>,
+    },
+    /// Selects active Library tab.
+    SelectLibraryTab(LibraryTab),
+    /// Opens a playlist or system-playlist by ID/URN.
+    OpenPlaylist(String),
+    /// Playlist detail arrived.
+    PlaylistLoaded {
+        /// Monotonic playlist load sequence.
+        seq: u64,
+        /// Requested playlist ID or URN.
+        id_or_urn: String,
+        /// Parsed playlist metadata and hydrated tracks.
+        result: Result<(UiPlaylist, Vec<UiTrack>), String>,
+    },
+
+    // Track detail & comments
+    /// Opens `TrackDetailView` for `track_id`.
+    OpenTrackDetail(u64),
+    /// Track detail + comments arrived.
+    TrackDetailLoaded {
+        /// Monotonic track detail sequence.
+        seq: u64,
+        /// Track detail DTO or error message.
+        result: Result<UiTrackDetail, String>,
+    },
+    /// Fetched waveform peaks for `TrackDetailView`.
+    TrackDetailWaveformLoaded {
+        /// Monotonic track detail sequence.
+        seq: u64,
+        /// Track ID matching detail view.
+        track_id: u64,
+        /// Normalized peaks (`0.0..=1.0`).
+        peaks: Vec<f32>,
+    },
+    /// Seeks active track or starts playback of `TrackDetailView`'s track at `Duration`.
+    SeekTrackDetail(Duration),
+    /// Seeks immediately if `track` is active, otherwise starts playing it and seeks once ready.
+    SeekOrPlayTrackAt {
+        /// Target track.
+        track: UiTrack,
+        /// Desired seek position.
+        position: Duration,
+    },
+    /// Comment composer text changed.
+    CommentDraftChanged(String),
+    /// Toggles attaching the active track timestamp to posted comments.
+    ToggleCommentAttachTime,
+    /// Posts the drafted comment to SoundCloud.
+    SubmitComment,
+    /// Comment post completed.
+    CommentPosted {
+        /// Monotonic track detail sequence.
+        seq: u64,
+        /// Posted track ID.
+        track_id: u64,
+        /// Newly posted comment or error message.
+        result: Result<UiComment, String>,
+    },
+    /// Clicking a tag pill navigates to Search for that tag.
+    SearchTag(String),
+
+    // Profile & Edit Profile
+    /// Opens `ProfileView` for `user_id`.
+    OpenProfile(u64),
+    /// Profile detail arrived.
+    ProfileLoaded {
+        /// Monotonic profile sequence.
+        seq: u64,
+        /// Parsed profile detail or error message.
+        result: Result<UiUserProfileDetail, String>,
+    },
+    /// Selects active tab inside `ProfileView`.
+    SelectProfileTab(ProfileTab),
+    /// Toggles follow state on the opened profile.
+    ToggleFollow(u64),
+    /// Follow toggle finished.
+    FollowToggled {
+        /// Target user ID.
+        user_id: u64,
+        /// Target state requested.
+        target_following: bool,
+        /// Server result.
+        result: Result<(), String>,
+    },
+    /// Draft profile username changed.
+    DraftProfileUsernameChanged(String),
+    /// Draft profile city changed.
+    DraftProfileCityChanged(String),
+    /// Draft profile country changed.
+    DraftProfileCountryChanged(String),
+    /// Draft profile bio changed.
+    DraftProfileBioChanged(String),
+    /// Opens native file dialog to pick a profile avatar.
+    PickProfileAvatar,
+    /// Opens native file dialog to pick a profile banner.
+    PickProfileBanner,
+    /// Native file picker returned a decoded preview + base64 payload.
+    ProfileImagePicked {
+        /// `"avatar"` or `"banner"`.
+        kind: &'static str,
+        /// Picked image payload or error string (`Ok(None)` when user cancelled).
+        result: Result<Option<PickedImage>, String>,
+    },
+    /// Saves profile metadata and any picked avatar/banner images.
+    SubmitEditProfile,
+    /// Profile save/upload completed.
+    EditProfileSaved(Result<(), String>),
+
+    // Search
+    /// Titlebar search input changed.
+    SearchQueryChanged(String),
+    /// Debounce timer fired for `search_seq`.
+    SearchDebounceFired(u64),
+    /// Immediate search submission on Enter.
+    SearchSubmit,
+    /// Search API response arrived.
+    SearchLoaded {
+        /// Monotonic query sequence guarding against stale overwrites.
+        seq: u64,
+        /// Categorized results or error message.
+        result: Result<SearchResults, String>,
+    },
+    /// Switches active Search tab.
+    SelectSearchTab(SearchTab),
+
+    // Playback & queue
+    /// Replaces queue and starts playing `start_index`.
+    PlayTracks {
+        /// Track context list.
+        tracks: Vec<UiTrack>,
+        /// Starting track index.
+        start_index: usize,
+    },
+    /// Plays `tracks` with shuffle enabled starting from a random-ish index.
+    ShufflePlayTracks(Vec<UiTrack>),
+    /// Plays an existing queue slot.
+    PlayQueueIndex(usize),
+    /// Removes a track from the queue.
+    RemoveQueueIndex(usize),
+    /// Clears the entire queue and stops playback.
+    ClearQueue,
+    /// Toggles play/pause.
+    TogglePlayPause,
+    /// Skips to next track.
+    NextTrack,
+    /// Restarts current track or moves to previous.
+    PrevTrack,
+    /// Toggles shuffle mode.
+    ToggleShuffle,
+    /// Cycles repeat mode (`Off -> All -> One -> Off`).
+    CycleRepeat,
+    /// Seeks to `Duration` requested from `WaveformScrubber` or keyboard.
+    SeekRequested(Duration),
+    /// Adjusts volume (`0.0..=1.0`).
+    VolumeChanged(f32),
+    /// Toggles mute without forgetting the previous volume level.
+    ToggleMute,
+    /// Event received from `sc_audio::AudioEngine`.
+    AudioEvent(PlayerEvent),
+    /// Broadcast audio event stream lagged by `u64` messages; resync from authoritative snapshot.
+    AudioLagged(u64),
+    /// Fetched waveform JSON peaks for `track_id`, guarded by monotonic `play_seq`.
+    WaveformLoaded {
+        /// Monotonic waveform sequence matching the active playback attempt.
+        play_seq: u64,
+        /// Track ID matching the active track.
+        track_id: u64,
+        /// Normalized `0.0..=1.0` waveform peaks.
+        peaks: Vec<f32>,
+    },
+
+    // Artwork
+    /// Decoded thumbnail and muted accent returned from worker.
+    ArtworkLoaded {
+        /// Original artwork URL.
+        url: String,
+        /// Decoded payload (`None` on fetch/decode error).
+        artwork: Option<DecodedArtwork>,
+    },
+
+    // Likes & playlists mutations
+    /// Optimistically toggles like state for `track_id`.
+    ToggleLike(u64),
+    /// Server like toggle finished.
+    LikeToggled {
+        /// Track ID.
+        track_id: u64,
+        /// Requested target state.
+        target_liked: bool,
+        /// Server result.
+        result: Result<(), String>,
+    },
+    /// Filter input inside `AddToPlaylistModal`.
+    AddPlaylistFilterChanged(String),
+    /// Toggles inline `+ New Playlist` form.
+    ToggleNewPlaylistCreator,
+    /// Draft title for inline playlist creation.
+    NewPlaylistTitleChanged(String),
+    /// Draft public/private toggle for inline playlist creation.
+    NewPlaylistPublicChanged(bool),
+    /// Creates a new playlist seeded with `track_id`.
+    SubmitNewPlaylist(u64),
+    /// Playlist creation finished.
+    PlaylistCreated(Result<String, String>),
+    /// Adds `track_id` to `playlist_id`.
+    ConfirmAddToPlaylist {
+        /// Numeric target playlist ID.
+        playlist_id: i64,
+        /// Track ID to append.
+        track_id: u64,
+    },
+    /// Add-to-playlist response finished.
+    AddedToPlaylist(Result<String, String>),
+
+    // Auth
+    /// Updates the pasted `oauth_token` input field.
+    TokenInputChanged(String),
+    /// Toggles visibility of the masked `oauth_token` input field.
+    ToggleTokenReveal,
+    /// Verifies and persists the pasted `oauth_token`.
+    SubmitToken,
+    /// Token verification completed.
+    TokenVerified {
+        /// Verified normalized token.
+        token: String,
+        /// Verification result.
+        result: Result<UserProfile, GetMeError>,
+    },
+    /// Startup session verification completed.
+    SessionChecked(Result<Option<UserProfile>, GetMeError>),
+    /// Signs out and clears user-scoped state.
+    SignOut,
+
+    // Settings
+    /// Updates draft theme mode.
+    DraftThemeChanged(ThemeMode),
+    /// Updates draft proxy toggle.
+    DraftProxyEnabledChanged(bool),
+    /// Protocol pill clicked (`http`, `https`, `socks4`, `socks5`).
+    DraftProxySchemeSelected(&'static str),
+    /// Updates draft proxy URL string.
+    DraftProxyUrlChanged(String),
+    /// Toggles visibility of the masked proxy URL input field.
+    ToggleProxyReveal,
+    /// Updates draft Discord RPC toggle.
+    DraftDiscordEnabledChanged(bool),
+    /// Updates draft minimize-to-tray toggle.
+    DraftMinimizeToTrayChanged(bool),
+    /// Updates draft opt-in `yt-dlp` fallback toggle for `WidevineDrm` tracks.
+    DraftYtdlpFallbackChanged(bool),
+    /// Background `yt-dlp` availability probe completed.
+    YtdlpProbed(YtdlpStatus),
+    /// Starts SHA-256-verified in-app download or update of official `yt-dlp.exe`.
+    DownloadYtdlp,
+    /// In-app `yt-dlp` download/update finished.
+    YtdlpDownloadFinished(Result<YtdlpStatus, String>),
+    /// Updates draft audio output device.
+    DraftAudioDeviceChanged(Option<String>),
+    /// Expands/collapses Advanced DataDome cookie section.
+    ToggleAdvancedSettings,
+    /// Updates draft DataDome cookie input.
+    DraftDatadomeChanged(String),
+    /// Runs `sc_core::SoundCloudClient::test_proxy` against the draft URL.
+    TestProxy,
+    /// Proxy test finished.
+    ProxyTested {
+        /// Sequence guard preventing stale test results overwriting newer ones.
+        seq: u64,
+        /// Diagnostic details.
+        details: ProxyTestDetails,
+    },
+    /// Validates, hot-rebuilds clients, and atomically persists settings.
+    SaveSettings,
+    /// Settings save completed.
+    SettingsSaved {
+        /// Monotonic save sequence preventing stale completions from clobbering newer state.
+        seq: u64,
+        /// Persisted settings or redacted error string.
+        result: Result<AppSettings, String>,
+    },
+
+    // Toast & external links
+    /// Dismisses the active toast.
+    DismissToast,
+    /// Auto-dismiss timer fired for `toast_seq`.
+    ToastTimerFired(u64),
+    /// Opens a validated HTTPS SoundCloud URL in the system browser.
+    OpenExternalUrl(String),
+    /// Periodic 60 fps animation tick emitted strictly while playing or transitioning and visible.
+    AnimTick(Instant),
+    /// Transition-only waveform hover enter/exit notification (never emitted per pixel).
+    WaveformHoverChanged {
+        /// `true` for TrackDetail scrubber, `false` for bottom PlayerDock scrubber.
+        is_detail: bool,
+        /// Whether the cursor entered (`true`) or left (`false`) the scrubber bounds.
+        hovered: bool,
+    },
+    /// Periodic low-frequency tick keeping Discord status pill fresh while visible.
+    StatusTick,
+    /// GitHub Releases update check completed.
+    UpdateChecked(Option<UpdateInfo>),
+}
+
+#[derive(Clone)]
+struct AudioSubKey {
+    id: u64,
+    engine: Option<AudioEngine>,
+}
+
+impl Hash for AudioSubKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.id.hash(state);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct NativeSubKey(u64);
+
+impl Hash for NativeSubKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
+    }
+}
+
+#[derive(Debug, Clone)]
+enum AudioStreamItem {
+    Event(PlayerEvent),
+    Lagged(u64),
+}
+
+fn audio_event_stream(
+    key: &AudioSubKey,
+) -> impl iced::futures::Stream<Item = AudioStreamItem> + use<> {
+    let engine = key.engine.clone();
+    iced::stream::channel(64, move |mut output: Sender<AudioStreamItem>| async move {
+        let Some(engine) = engine else {
+            std::future::pending::<()>().await;
+            return;
+        };
+        let mut rx = engine.subscribe_events();
+        loop {
+            match rx.recv().await {
+                Ok(event) => {
+                    if output.send(AudioStreamItem::Event(event)).await.is_err() {
+                        break;
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                    tracing::warn!(skipped, "audio event stream lagged; requesting resync");
+                    if output.send(AudioStreamItem::Lagged(skipped)).await.is_err() {
+                        break;
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    })
+}
+
+fn native_event_stream(_key: &NativeSubKey) -> impl iced::futures::Stream<Item = NativeEvent> + use<> {
+    iced::stream::channel(64, move |mut output: Sender<NativeEvent>| async move {
+        let mut rx = native::subscribe_native_events();
+        loop {
+            match rx.recv().await {
+                Ok(event) => {
+                    if output.send(event).await.is_err() {
+                        break;
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                    tracing::warn!(skipped, "native event stream lagged; continuing");
+                    continue;
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    })
+}
+
+/// Root `iced 0.14` application state.
+pub struct ScApp {
+    settings: Arc<RwLock<AppSettings>>,
+    settings_path: Option<PathBuf>,
+    sc_client: SoundCloudClient,
+    media_cache: Arc<MediaCache>,
+    discord: DiscordRpcHandle,
+    audio: Option<AudioEngine>,
+    native: NativeIntegration,
+    window_hidden: bool,
+    window_width: f32,
+    minimize_to_tray: bool,
+
+    // Navigation & overlays
+    route: NavRoute,
+    history_back: Vec<NavRoute>,
+    history_forward: Vec<NavRoute>,
+    theme_mode: ThemeMode,
+    queue_open: bool,
+    account_menu_open: bool,
+    modal: Option<ActiveModal>,
+    toast: Option<ToastNotice>,
+    toast_seq: u64,
+    motion: MotionState,
+
+    // Auth
+    auth_epoch: u64,
+    user: Option<UserProfile>,
+    token_input: String,
+    token_revealed: bool,
+    auth_busy: bool,
+    auth_error: Option<String>,
+
+    // Discover & Feed
+    shelves: Vec<DiscoverShelf>,
+    discover_loading: bool,
+    discover_error: Option<String>,
+    feed_seq: u64,
+    feed_tracks: Vec<UiTrack>,
+    feed_next_href: Option<String>,
+    feed_loading: bool,
+    feed_loading_more: bool,
+    feed_error: Option<String>,
+
+    // Library & Playlist detail
+    library_tab: LibraryTab,
+    likes: Vec<UiTrack>,
+    liked_ids: HashSet<u64>,
+    playlists: Vec<UiPlaylist>,
+    library_loading: bool,
+    library_error: Option<String>,
+    playlist_seq: u64,
+    active_playlist: Option<UiPlaylist>,
+    active_playlist_tracks: Vec<UiTrack>,
+    playlist_loading: bool,
+    playlist_error: Option<String>,
+
+    // Track detail & comments
+    track_detail_seq: u64,
+    active_track_detail: Option<UiTrackDetail>,
+    track_detail_waveform: (Option<u64>, Vec<f32>),
+    track_detail_loading: bool,
+    track_detail_error: Option<String>,
+    comment_draft: String,
+    comment_attach_time: bool,
+    comment_posting: bool,
+    comment_error: Option<String>,
+
+    // Profile & Edit Profile
+    profile_seq: u64,
+    active_profile: Option<UiUserProfileDetail>,
+    profile_tab: ProfileTab,
+    profile_loading: bool,
+    profile_error: Option<String>,
+    follow_busy: bool,
+    draft_profile_username: String,
+    draft_profile_city: String,
+    draft_profile_country: String,
+    draft_profile_bio: String,
+    draft_profile_avatar: Option<PickedImage>,
+    draft_profile_banner: Option<PickedImage>,
+    edit_profile_saving: bool,
+    edit_profile_error: Option<String>,
+
+    // Add to playlist modal state
+    add_playlist_filter: String,
+    new_playlist_open: bool,
+    new_playlist_title: String,
+    new_playlist_public: bool,
+    add_playlist_busy: bool,
+    add_playlist_error: Option<String>,
+
+    // Search
+    search_query: String,
+    search_tab: SearchTab,
+    search_results: SearchResults,
+    search_loading: bool,
+    search_error: Option<String>,
+    search_seq: u64,
+
+    // Playback
+    player_snapshot: PlayerSnapshot,
+    queue_tracks: Vec<UiTrack>,
+    queue_current_index: Option<usize>,
+    pending_seek_after_play: Option<(u64, Duration)>,
+    pending_play_track_id: Option<u64>,
+    unavailable_tracks: HashMap<u64, StreamUnavailableReason>,
+    consecutive_drm_skips: u32,
+    waveform_track_id: Option<u64>,
+    waveform_peaks: Vec<f32>,
+    waveform_play_seq: u64,
+    audio_level: f32,
+    visual_level: f32,
+    volume: f32,
+    last_nonzero_volume: f32,
+    muted: bool,
+
+    // Visual caches
+    artwork: ArtworkStore,
+    ambient_color: [f32; 3],
+    glow_handle: ImageHandle,
+
+    // Settings draft
+    proxy_enabled: bool,
+    proxy_url: String,
+    discord_enabled: bool,
+    applied_audio_device: Option<String>,
+    draft_theme: ThemeMode,
+    draft_proxy_enabled: bool,
+    draft_proxy_url: String,
+    draft_proxy_revealed: bool,
+    draft_discord_enabled: bool,
+    draft_minimize_to_tray: bool,
+    draft_ytdlp_fallback: bool,
+    ytdlp_status: YtdlpStatus,
+    ytdlp_downloading: bool,
+    ytdlp_bot_check_seen: bool,
+    draft_audio_device: Option<String>,
+    draft_advanced_open: bool,
+    draft_datadome_input: String,
+    draft_datadome_dirty: bool,
+    audio_devices: Vec<String>,
+    proxy_test_seq: u64,
+    proxy_testing: bool,
+    proxy_test_result: Option<ProxyTestDetails>,
+    settings_error: Option<String>,
+    settings_saving: bool,
+    settings_save_seq: u64,
+    discord_status: String,
+    available_update: Option<UpdateInfo>,
+}
+
+impl Drop for ScApp {
+    fn drop(&mut self) {
+        self.discord.clear();
+        self.native.shutdown();
+    }
+}
+
+struct BootContext {
+    settings: Arc<RwLock<AppSettings>>,
+    settings_path: Option<PathBuf>,
+    sc_client: SoundCloudClient,
+    startup_toast: Option<ToastNotice>,
+    startup_proxy_fallback: bool,
+}
+
+impl ScApp {
+    fn boot(ctx: BootContext) -> (Self, Task<Message>) {
+        let BootContext {
+            settings: settings_arc,
+            settings_path,
+            sc_client,
+            mut startup_toast,
+            startup_proxy_fallback,
+        } = ctx;
+        let (
+            theme_mode,
+            initial_volume,
+            discord_enabled,
+            draft_proxy_enabled,
+            draft_proxy_url,
+            minimize_to_tray,
+            draft_ytdlp_fallback,
+            draft_audio_device,
+            has_token,
+        ) = settings_arc
+            .read()
+            .map(|s| {
+                (
+                    s.theme,
+                    s.volume.clamp(0.0, 1.0),
+                    s.discord_rpc_enabled,
+                    s.proxy_enabled,
+                    s.proxy_url.clone(),
+                    s.minimize_to_tray,
+                    s.ytdlp_fallback_enabled,
+                    s.audio_device.clone(),
+                    s.oauth_token.is_some(),
+                )
+            })
+            .unwrap_or((
+                ThemeMode::DarkGray,
+                1.0,
+                true,
+                false,
+                String::new(),
+                true,
+                true,
+                None,
+                false,
+            ));
+
+        let cache_root = default_local_data_dir()
+            .unwrap_or_else(|| std::env::temp_dir().join("soundcloud-desktop-cache"));
+        let media_cache = Arc::new(MediaCache::new(MediaCacheConfig::with_root(cache_root)));
+        let discord = DiscordRpcHandle::new(discord_enabled);
+        let discord_status = discord.status();
+
+        let audio = match AudioEngine::start(sc_client.clone(), Arc::clone(&settings_arc)) {
+            Ok(engine) => Some(engine),
+            Err(e) => {
+                startup_toast.get_or_insert(ToastNotice {
+                    message: format!("Audio output unavailable: {e}"),
+                    action_url: None,
+                    is_drm: false,
+                    is_error: true,
+                    open_settings_advanced: false,
+                });
+                None
+            }
+        };
+
+        let audio_devices = list_output_devices();
+
+        let initial_glow = canvas_widgets::build_ambient_glow_texture(
+            DEFAULT_AMBIENT_RGB,
+            AppPalette::for_mode(theme_mode).glow_alpha,
+        );
+        let mut motion = MotionState::new();
+        motion
+            .theme_seg_pos
+            .snap(if theme_mode == ThemeMode::Amoled {
+                1.0
+            } else {
+                0.0
+            });
+        motion
+            .proxy_seg_pos
+            .snap(proxy_scheme_index(&draft_proxy_url));
+        if startup_toast.is_some() {
+            motion.start_toast_enter(Instant::now());
+        }
+
+        let mut app = Self {
+            settings: settings_arc,
+            settings_path,
+            sc_client,
+            media_cache,
+            discord,
+            audio,
+            native: NativeIntegration::new(),
+            window_hidden: false,
+            window_width: 1280.0,
+            minimize_to_tray,
+            route: NavRoute::Home,
+            history_back: Vec::new(),
+            history_forward: Vec::new(),
+            theme_mode,
+            queue_open: false,
+            account_menu_open: false,
+            modal: None,
+            toast: startup_toast,
+            toast_seq: 0,
+            motion,
+            auth_epoch: 1,
+            user: None,
+            token_input: String::new(),
+            token_revealed: false,
+            auth_busy: false,
+            auth_error: None,
+            shelves: Vec::new(),
+            discover_loading: true,
+            discover_error: None,
+            feed_seq: 0,
+            feed_tracks: Vec::new(),
+            feed_next_href: None,
+            feed_loading: false,
+            feed_loading_more: false,
+            feed_error: None,
+            library_tab: LibraryTab::Likes,
+            likes: Vec::new(),
+            liked_ids: HashSet::new(),
+            playlists: Vec::new(),
+            library_loading: false,
+            library_error: None,
+            playlist_seq: 0,
+            active_playlist: None,
+            active_playlist_tracks: Vec::new(),
+            playlist_loading: false,
+            playlist_error: None,
+            track_detail_seq: 0,
+            active_track_detail: None,
+            track_detail_waveform: (None, Vec::new()),
+            track_detail_loading: false,
+            track_detail_error: None,
+            comment_draft: String::new(),
+            comment_attach_time: true,
+            comment_posting: false,
+            comment_error: None,
+            profile_seq: 0,
+            active_profile: None,
+            profile_tab: ProfileTab::Tracks,
+            profile_loading: false,
+            profile_error: None,
+            follow_busy: false,
+            draft_profile_username: String::new(),
+            draft_profile_city: String::new(),
+            draft_profile_country: String::new(),
+            draft_profile_bio: String::new(),
+            draft_profile_avatar: None,
+            draft_profile_banner: None,
+            edit_profile_saving: false,
+            edit_profile_error: None,
+            add_playlist_filter: String::new(),
+            new_playlist_open: false,
+            new_playlist_title: String::new(),
+            new_playlist_public: true,
+            add_playlist_busy: false,
+            add_playlist_error: None,
+            search_query: String::new(),
+            search_tab: SearchTab::Tracks,
+            search_results: SearchResults::default(),
+            search_loading: false,
+            search_error: None,
+            search_seq: 0,
+            player_snapshot: PlayerSnapshot {
+                volume: initial_volume,
+                ..Default::default()
+            },
+            queue_tracks: Vec::new(),
+            queue_current_index: None,
+            pending_seek_after_play: None,
+            pending_play_track_id: None,
+            unavailable_tracks: HashMap::new(),
+            consecutive_drm_skips: 0,
+            waveform_track_id: None,
+            waveform_peaks: Vec::new(),
+            waveform_play_seq: 0,
+            audio_level: 0.0,
+            visual_level: 0.0,
+            volume: initial_volume,
+            last_nonzero_volume: if initial_volume > 0.05 {
+                initial_volume
+            } else {
+                0.8
+            },
+            muted: initial_volume <= 0.001,
+            artwork: ArtworkStore::default(),
+            ambient_color: DEFAULT_AMBIENT_RGB,
+            glow_handle: initial_glow,
+            proxy_enabled: !startup_proxy_fallback && draft_proxy_enabled,
+            proxy_url: draft_proxy_url.clone(),
+            discord_enabled,
+            applied_audio_device: draft_audio_device.clone(),
+            draft_theme: theme_mode,
+            draft_proxy_enabled,
+            draft_proxy_url,
+            draft_proxy_revealed: false,
+            draft_discord_enabled: discord_enabled,
+            draft_minimize_to_tray: minimize_to_tray,
+            draft_ytdlp_fallback,
+            ytdlp_status: YtdlpStatus {
+                available: false,
+                path: None,
+                version: None,
+                source: None,
+            },
+            ytdlp_downloading: false,
+            ytdlp_bot_check_seen: false,
+            draft_audio_device,
+            draft_advanced_open: false,
+            draft_datadome_input: String::new(),
+            draft_datadome_dirty: false,
+            audio_devices,
+            proxy_test_seq: 0,
+            proxy_testing: false,
+            proxy_test_result: None,
+            settings_error: None,
+            settings_saving: false,
+            settings_save_seq: 0,
+            discord_status,
+            available_update: None,
+        };
+
+        let update_client = app.sc_client.clone();
+        let mut tasks = vec![
+            app.fetch_discover_task(),
+            Task::perform(
+                async move { update_client.check_for_update().await.ok().flatten() },
+                Message::UpdateChecked,
+            ),
+            Task::perform(
+                async move {
+                    tokio::task::spawn_blocking(probe_ytdlp)
+                        .await
+                        .unwrap_or(YtdlpStatus {
+                            available: false,
+                            path: None,
+                            version: None,
+                            source: None,
+                        })
+                },
+                Message::YtdlpProbed,
+            ),
+            Task::perform(
+                async move {
+                    let _ = tokio::task::spawn_blocking(|| {
+                        let exe_dir = std::env::current_exe()
+                            .ok()
+                            .and_then(|p| p.parent().map(std::path::Path::to_path_buf));
+                        let local_dir = default_local_data_dir();
+                        let config_dir = default_config_dir();
+                        let report = cleanup_legacy_artifacts(
+                            exe_dir.as_deref(),
+                            local_dir.as_deref(),
+                            config_dir.as_deref(),
+                        );
+                        if report.removed_any() || report.skipped_locked > 0 {
+                            tracing::info!("{}", report.log_summary());
+                        }
+                    })
+                    .await;
+                },
+                |()| Message::Noop,
+            ),
+        ];
+        if has_token {
+            let client = app.sc_client.clone();
+            tasks.push(Task::perform(
+                async move {
+                    client
+                        .verify_stored_session()
+                        .await
+                        .map(|opt| opt.as_ref().and_then(parse_user_profile))
+                },
+                Message::SessionChecked,
+            ));
+        }
+
+        (app, Task::batch(tasks))
+    }
+
+    fn theme(&self) -> Theme {
+        AppPalette::for_mode(self.theme_mode).to_iced_theme(self.theme_mode)
+    }
+
+    fn title(&self) -> String {
+        match &self.player_snapshot.track {
+            Some(t) if self.player_snapshot.state == PlayerState::Playing => {
+                format!("{} — {} · SoundCloud", t.title, t.artist)
+            }
+            _ => "SoundCloud".to_string(),
+        }
+    }
+
+    fn subscription(&self) -> Subscription<Message> {
+        let audio_sub = Subscription::run_with(
+            AudioSubKey {
+                id: 1,
+                engine: self.audio.clone(),
+            },
+            audio_event_stream,
+        )
+        .map(|item| match item {
+            AudioStreamItem::Event(ev) => Message::AudioEvent(ev),
+            AudioStreamItem::Lagged(skipped) => Message::AudioLagged(skipped),
+        });
+
+        let native_sub = Subscription::run_with(NativeSubKey(1), native_event_stream)
+            .map(Message::NativeEvent);
+
+        let open_sub = window::open_events().map(Message::WindowOpened);
+        let resize_sub = window::resize_events().map(|(_id, size)| Message::WindowResized(size));
+        let close_sub = window::close_requests().map(|_| Message::CloseWindow);
+
+        let events_sub = event::listen_with(|ev, status, _| match (&ev, status) {
+            (
+                Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }),
+                _,
+            ) if modifiers.command()
+                && matches!(key, Key::Character(c) if c.eq_ignore_ascii_case("k") || c.as_str() == ",") =>
+            {
+                Some(Message::GlobalEvent(ev))
+            }
+            (
+                Event::Keyboard(keyboard::Event::KeyPressed {
+                    key: Key::Named(key::Named::Escape),
+                    ..
+                }),
+                _,
+            ) => Some(Message::GlobalEvent(ev)),
+            (
+                Event::Keyboard(keyboard::Event::KeyPressed {
+                    key: Key::Named(key::Named::ArrowLeft | key::Named::ArrowRight),
+                    modifiers,
+                    ..
+                }),
+                _,
+            ) if modifiers.alt() => Some(Message::GlobalEvent(ev)),
+            (
+                Event::Keyboard(keyboard::Event::KeyPressed {
+                    key:
+                        Key::Named(
+                            key::Named::Space
+                            | key::Named::ArrowLeft
+                            | key::Named::ArrowRight
+                            | key::Named::ArrowUp
+                            | key::Named::ArrowDown,
+                        ),
+                    modifiers,
+                    ..
+                }),
+                event::Status::Ignored,
+            ) if modifiers.is_empty() => Some(Message::GlobalEvent(ev)),
+            (
+                Event::Mouse(mouse::Event::ButtonPressed(
+                    mouse::Button::Back | mouse::Button::Forward,
+                )),
+                _,
+            ) => Some(Message::GlobalEvent(ev)),
+            _ => None,
+        });
+
+        // Suspend all periodic timers when hidden in tray (~0% idle CPU). The 16ms (~60 fps) clock
+        // runs strictly while visible AND either playing or finishing a bounded UI transition.
+        if self.window_hidden {
+            Subscription::batch([audio_sub, native_sub, open_sub, resize_sub, close_sub])
+        } else {
+            let mut subs = vec![
+                audio_sub, native_sub, open_sub, resize_sub, close_sub, events_sub,
+            ];
+            if self.discord_enabled {
+                subs.push(iced::time::every(Duration::from_secs(5)).map(|_| Message::StatusTick));
+            }
+            let is_playing = self.player_snapshot.state == PlayerState::Playing;
+            if is_playing || self.motion.has_active() {
+                subs.push(
+                    iced::time::every(Duration::from_millis(16)).map(Message::AnimTick),
+                );
+            }
+            Subscription::batch(subs)
+        }
+    }
+
+    fn update(&mut self, msg: Message) -> Task<Message> {
+        match msg {
+            Message::Noop => Task::none(),
+            Message::WindowOpened(id) => {
+                self.native.init_tray();
+                window::run(id, native::extract_hwnd).map(Message::WindowHandleReady)
+            }
+            Message::WindowResized(size) => {
+                if size.width.is_finite() && size.width > 0.0 {
+                    self.window_width = size.width;
+                }
+                self.native.sync_window_corners();
+                Task::none()
+            }
+            Message::WindowHandleReady(hwnd_opt) => {
+                if let Some(hwnd) = hwnd_opt {
+                    self.native.init_smtc(hwnd);
+                    self.native.init_window_chrome(self.theme_mode);
+                }
+                Task::none()
+            }
+            Message::DragWindow => window::latest().and_then(window::drag),
+            Message::MinimizeWindow => window::latest().and_then(|id| window::minimize(id, true)),
+            Message::ToggleMaximize => window::latest().and_then(window::toggle_maximize),
+            Message::CloseWindow => {
+                if self.minimize_to_tray {
+                    self.window_hidden = true;
+                    self.audio_level = 0.0;
+                    self.visual_level = 0.0;
+                    self.motion.settle_all();
+                    self.native.set_window_visible(false);
+                    Task::none()
+                } else {
+                    self.update(Message::QuitApp)
+                }
+            }
+            Message::QuitApp => {
+                self.discord.clear();
+                self.native.shutdown();
+                if let Some(ref engine) = self.audio {
+                    let eng = engine.clone();
+                    return Task::perform(
+                        async move {
+                            let _ = tokio::time::timeout(
+                                Duration::from_millis(250),
+                                eng.send(PlayerCommand::Stop),
+                            )
+                            .await;
+                        },
+                        |()| Message::Noop,
+                    )
+                    .chain(iced::exit());
+                }
+                iced::exit()
+            }
+            Message::NativeEvent(ev) => self.handle_native_event(ev),
+            Message::GlobalEvent(ev) => self.handle_hotkey(ev),
+
+            Message::Navigate(route) => {
+                self.account_menu_open = false;
+                self.navigate_to(route, true)
+            }
+            Message::NavigateBack => {
+                self.account_menu_open = false;
+                if let Some(prev) = pop_history(&mut self.history_back, &mut self.history_forward, &self.route) {
+                    self.navigate_to(prev, false)
+                } else {
+                    Task::none()
+                }
+            }
+            Message::NavigateForward => {
+                self.account_menu_open = false;
+                if let Some(next) = pop_history(&mut self.history_forward, &mut self.history_back, &self.route) {
+                    self.navigate_to(next, false)
+                } else {
+                    Task::none()
+                }
+            }
+            Message::CardHovered(key) => {
+                self.motion.set_hovered_card(key, Instant::now());
+                Task::none()
+            }
+            Message::ToggleQueueDrawer => {
+                self.queue_open = !self.queue_open;
+                self.motion.set_queue_open(self.queue_open, Instant::now());
+                Task::none()
+            }
+            Message::ToggleAccountMenu => {
+                self.account_menu_open = !self.account_menu_open;
+                Task::none()
+            }
+            Message::CloseAccountMenu => {
+                self.account_menu_open = false;
+                Task::none()
+            }
+            Message::OpenSignIn => {
+                self.account_menu_open = false;
+                self.auth_error = None;
+                self.token_revealed = false;
+                self.modal = Some(ActiveModal::SignIn);
+                self.motion.start_modal_enter(Instant::now());
+                Task::none()
+            }
+            Message::OpenSettings => self.open_settings_modal(false),
+            Message::OpenSettingsAdvanced => {
+                self.toast = None;
+                self.open_settings_modal(true)
+            }
+            Message::OpenAddToPlaylist(track_id) => {
+                self.account_menu_open = false;
+                if self.user.is_none() {
+                    self.modal = Some(ActiveModal::SignIn);
+                } else {
+                    self.add_playlist_filter.clear();
+                    self.new_playlist_open = false;
+                    self.new_playlist_title.clear();
+                    self.new_playlist_public = true;
+                    self.add_playlist_busy = false;
+                    self.add_playlist_error = None;
+                    self.modal = Some(ActiveModal::AddToPlaylist(track_id));
+                }
+                self.motion.start_modal_enter(Instant::now());
+                Task::none()
+            }
+            Message::OpenEditProfile => {
+                let Some(profile) = self.active_profile.clone() else {
+                    return Task::none();
+                };
+                self.draft_profile_username = profile.username;
+                self.draft_profile_city = profile.city;
+                self.draft_profile_country = profile.country;
+                self.draft_profile_bio = profile.description;
+                self.draft_profile_avatar = None;
+                self.draft_profile_banner = None;
+                self.edit_profile_saving = false;
+                self.edit_profile_error = None;
+                self.modal = Some(ActiveModal::EditProfile);
+                self.motion.start_modal_enter(Instant::now());
+                Task::none()
+            }
+            Message::CloseModal => {
+                let busy = match self.modal {
+                    Some(ActiveModal::Settings) => self.settings_saving,
+                    Some(ActiveModal::SignIn) => self.auth_busy,
+                    Some(ActiveModal::EditProfile) => self.edit_profile_saving,
+                    Some(ActiveModal::AddToPlaylist(_)) => self.add_playlist_busy,
+                    None => false,
+                };
+                if busy {
+                    return Task::none();
+                }
+                if matches!(self.modal, Some(ActiveModal::SignIn)) {
+                    self.token_input.clear();
+                    self.token_revealed = false;
+                }
+                if matches!(self.modal, Some(ActiveModal::Settings)) {
+                    self.draft_proxy_revealed = false;
+                    self.draft_datadome_input.clear();
+                    self.draft_datadome_dirty = false;
+                    self.proxy_test_seq = self.proxy_test_seq.wrapping_add(1);
+                    self.proxy_testing = false;
+                    self.native
+                        .apply_window_border(Some(native::border_rgb_for_theme(self.theme_mode)));
+                }
+                if matches!(self.modal, Some(ActiveModal::EditProfile)) {
+                    self.draft_profile_avatar = None;
+                    self.draft_profile_banner = None;
+                }
+                self.modal = None;
+                self.auth_error = None;
+                self.settings_error = None;
+                self.edit_profile_error = None;
+                self.add_playlist_error = None;
+                Task::none()
+            }
+
+            Message::RefreshDiscover => self.fetch_discover_task(),
+            Message::ScrollShelf { index, delta_x } => operation::scroll_by(
+                home::shelf_scroll_id(index),
+                iced::widget::scrollable::AbsoluteOffset { x: delta_x, y: 0.0 },
+            ),
+            Message::DiscoverLoaded { auth_epoch, result } => {
+                if auth_epoch != self.auth_epoch {
+                    return Task::none();
+                }
+                self.discover_loading = false;
+                match result {
+                    Ok(mut shelves) => {
+                        self.discover_error = None;
+                        let _ = hydrate_shelf_playlist_artwork(&mut shelves, &self.playlists);
+                        let urls: Vec<String> = shelves
+                            .iter()
+                            .flat_map(|s| {
+                                s.items
+                                    .iter()
+                                    .filter_map(|i| i.artwork_url().map(str::to_owned))
+                            })
+                            .collect();
+                        self.shelves = shelves;
+                        self.queue_artwork_fetches_dim(urls, DIM_CARD)
+                    }
+                    Err(err) => {
+                        self.discover_error = Some(err);
+                        Task::none()
+                    }
+                }
+            }
+            Message::RefreshFeed => self.fetch_feed_page_task(None, false),
+            Message::LoadMoreFeed => {
+                if self.feed_loading_more {
+                    return Task::none();
+                }
+                let Some(next) = self.feed_next_href.clone() else {
+                    return Task::none();
+                };
+                self.fetch_feed_page_task(Some(next), true)
+            }
+            Message::FeedPageLoaded {
+                auth_epoch,
+                seq,
+                append,
+                result,
+            } => {
+                if auth_epoch != self.auth_epoch || seq != self.feed_seq {
+                    return Task::none();
+                }
+                self.feed_loading = false;
+                self.feed_loading_more = false;
+                match result {
+                    Ok((tracks, next_href)) => {
+                        self.feed_error = None;
+                        self.feed_next_href = next_href;
+                        let urls: Vec<String> = tracks
+                            .iter()
+                            .filter_map(|t| t.artwork_url.clone())
+                            .collect();
+                        if append {
+                            let existing: HashSet<u64> =
+                                self.feed_tracks.iter().map(|t| t.id).collect();
+                            for tr in tracks {
+                                if !existing.contains(&tr.id) {
+                                    self.feed_tracks.push(tr);
+                                }
+                            }
+                        } else {
+                            self.feed_tracks = tracks;
+                        }
+                        self.queue_artwork_fetches_dim(urls, DIM_ROW)
+                    }
+                    Err(err) => {
+                        self.feed_error = Some(err);
+                        Task::none()
+                    }
+                }
+            }
+            Message::RefreshLibrary => self.fetch_library_task(),
+            Message::LibraryLoaded { auth_epoch, result } => {
+                if auth_epoch != self.auth_epoch {
+                    return Task::none();
+                }
+                self.library_loading = false;
+                match result {
+                    Ok((likes, playlists)) => {
+                        self.library_error = None;
+                        self.liked_ids = likes.iter().map(|t| t.id).collect();
+                        let like_urls: Vec<String> = likes
+                            .iter()
+                            .filter_map(|t| t.artwork_url.clone())
+                            .collect();
+                        let playlist_urls: Vec<String> = playlists
+                            .iter()
+                            .filter_map(|p| p.artwork_url.clone())
+                            .collect();
+                        self.likes = likes;
+                        let hydrated_shelf_urls =
+                            hydrate_shelf_playlist_artwork(&mut self.shelves, &playlists);
+                        self.playlists = playlists;
+                        self.sync_sidebar_pill(Instant::now());
+                        Task::batch([
+                            self.queue_artwork_fetches_dim(like_urls, DIM_ROW),
+                            self.queue_artwork_fetches_dim(playlist_urls, DIM_CARD),
+                            self.queue_artwork_fetches_dim(hydrated_shelf_urls, DIM_CARD),
+                        ])
+                    }
+                    Err(err) => {
+                        self.library_error = Some(err);
+                        Task::none()
+                    }
+                }
+            }
+            Message::SelectLibraryTab(tab) => {
+                self.library_tab = tab;
+                let pos = if tab == LibraryTab::Playlists {
+                    1.0
+                } else {
+                    0.0
+                };
+                self.motion
+                    .library_tab_pos
+                    .go(pos, TAB_SLIDE_DURATION, Instant::now());
+                match tab {
+                    LibraryTab::Playlists => {
+                        let urls: Vec<String> = self
+                            .playlists
+                            .iter()
+                            .filter_map(|p| p.artwork_url.clone())
+                            .collect();
+                        self.queue_artwork_fetches_dim(urls, DIM_CARD)
+                    }
+                    LibraryTab::Likes => {
+                        let urls: Vec<String> = self
+                            .likes
+                            .iter()
+                            .filter_map(|t| t.artwork_url.clone())
+                            .collect();
+                        self.queue_artwork_fetches_dim(urls, DIM_ROW)
+                    }
+                }
+            }
+            Message::OpenPlaylist(id_or_urn) => {
+                self.account_menu_open = false;
+                self.navigate_to(NavRoute::PlaylistDetail(id_or_urn), true)
+            }
+            Message::PlaylistLoaded {
+                seq,
+                id_or_urn,
+                result,
+            } => {
+                if seq != self.playlist_seq || self.route != NavRoute::PlaylistDetail(id_or_urn) {
+                    return Task::none();
+                }
+                self.playlist_loading = false;
+                match result {
+                    Ok((pl, tracks)) => {
+                        self.playlist_error = None;
+                        let mut urls = Vec::new();
+                        if let Some(ref u) = pl.artwork_url {
+                            urls.push(u.clone());
+                        }
+                        urls.extend(tracks.iter().filter_map(|t| t.artwork_url.clone()));
+                        let hydrated =
+                            hydrate_shelf_playlist_artwork(&mut self.shelves, std::slice::from_ref(&pl));
+                        urls.extend(hydrated);
+                        self.active_playlist = Some(pl);
+                        self.active_playlist_tracks = tracks;
+                        self.queue_artwork_fetches(urls)
+                    }
+                    Err(err) => {
+                        self.playlist_error = Some(err);
+                        Task::none()
+                    }
+                }
+            }
+
+            // Track detail & comments
+            Message::OpenTrackDetail(track_id) => {
+                self.account_menu_open = false;
+                self.navigate_to(NavRoute::TrackDetail(track_id), true)
+            }
+            Message::TrackDetailLoaded { seq, result } => {
+                if seq != self.track_detail_seq {
+                    return Task::none();
+                }
+                self.track_detail_loading = false;
+                match result {
+                    Ok(detail) => {
+                        self.track_detail_error = None;
+                        let mut urls = Vec::new();
+                        if let Some(ref u) = detail.track.artwork_url {
+                            urls.push(u.clone());
+                        }
+                        if let Some(ref u) = detail.author_avatar_url {
+                            urls.push(u.clone());
+                        }
+                        urls.extend(
+                            detail
+                                .comments
+                                .iter()
+                                .filter_map(|c| c.author_avatar_url.clone()),
+                        );
+                        let tid = detail.track.id;
+                        let wf_url_opt = detail.track.waveform_url.clone();
+                        self.active_track_detail = Some(detail);
+
+                        let mut tasks = vec![self.queue_artwork_fetches_dim(urls, DIM_HERO)];
+                        if self.waveform_track_id != Some(tid)
+                            && self.track_detail_waveform.0 != Some(tid)
+                            && let Some(wf_url) = wf_url_opt
+                        {
+                            let cache = Arc::clone(&self.media_cache);
+                            let client = self.sc_client.clone();
+                            tasks.push(Task::perform(
+                                async move {
+                                    cache
+                                        .get_or_fetch_waveform(&client, &wf_url)
+                                        .await
+                                        .unwrap_or_default()
+                                },
+                                move |peaks| Message::TrackDetailWaveformLoaded {
+                                    seq,
+                                    track_id: tid,
+                                    peaks,
+                                },
+                            ));
+                        }
+                        Task::batch(tasks)
+                    }
+                    Err(err) => {
+                        self.track_detail_error = Some(err);
+                        Task::none()
+                    }
+                }
+            }
+            Message::TrackDetailWaveformLoaded {
+                seq,
+                track_id,
+                peaks,
+            } => {
+                if seq == self.track_detail_seq {
+                    let has_peaks = !peaks.is_empty();
+                    self.track_detail_waveform = (Some(track_id), peaks);
+                    if has_peaks {
+                        self.motion.start_waveform_reveal(true, Instant::now());
+                    }
+                }
+                Task::none()
+            }
+            Message::SeekTrackDetail(pos) => {
+                let Some(ref detail) = self.active_track_detail else {
+                    return Task::none();
+                };
+                let track = detail.track.clone();
+                self.update(Message::SeekOrPlayTrackAt {
+                    track,
+                    position: pos,
+                })
+            }
+            Message::SeekOrPlayTrackAt { track, position } => {
+                if self.player_snapshot.track.as_ref().map(|t| t.id) == Some(track.id) {
+                    self.pending_seek_after_play = None;
+                    self.update(Message::SeekRequested(position))
+                } else {
+                    self.pending_seek_after_play = Some((track.id, position));
+                    self.update(Message::PlayTracks {
+                        tracks: vec![track],
+                        start_index: 0,
+                    })
+                }
+            }
+            Message::CommentDraftChanged(val) => {
+                self.comment_draft = val;
+                Task::none()
+            }
+            Message::ToggleCommentAttachTime => {
+                self.comment_attach_time = !self.comment_attach_time;
+                Task::none()
+            }
+            Message::SubmitComment => {
+                let Some(ref detail) = self.active_track_detail else {
+                    return Task::none();
+                };
+                let Some(token) = self.current_token() else {
+                    self.modal = Some(ActiveModal::SignIn);
+                    return Task::none();
+                };
+                let text_body = self.comment_draft.trim().to_string();
+                if text_body.is_empty() {
+                    self.comment_error = Some("Write a comment before posting.".to_string());
+                    return Task::none();
+                }
+                let track_id = detail.track.id;
+                let is_active = self.player_snapshot.track.as_ref().map(|t| t.id) == Some(track_id);
+                let ts_ms = if self.comment_attach_time && is_active {
+                    Some(self.player_snapshot.position.as_millis() as i64)
+                } else if self.comment_attach_time {
+                    Some(0)
+                } else {
+                    None
+                };
+                let me_profile = self.user.clone();
+                let seq = self.track_detail_seq;
+                self.comment_posting = true;
+                self.comment_error = None;
+                let client = self.sc_client.clone();
+                Task::perform(
+                    async move {
+                        let json = client
+                            .post_track_comment(track_id as i64, &text_body, ts_ms, &token)
+                            .await
+                            .map_err(|e| redact_credentials_in_text(&e.to_string()))?;
+                        let comment = parse_comment(&json).unwrap_or_else(|| UiComment {
+                            id: json.get("id").and_then(|v| v.as_u64()).unwrap_or(0),
+                            body: text_body,
+                            timestamp_ms: ts_ms.map(|v| v.max(0) as u64),
+                            created_at: Some("Just now".to_string()),
+                            author_id: me_profile.as_ref().map(|u| u.id),
+                            author_username: me_profile
+                                .as_ref()
+                                .map(|u| u.username.clone())
+                                .unwrap_or_else(|| "You".to_string()),
+                            author_avatar_url: me_profile.and_then(|u| u.avatar_url),
+                        });
+                        Ok(comment)
+                    },
+                    move |result| Message::CommentPosted {
+                        seq,
+                        track_id,
+                        result,
+                    },
+                )
+            }
+            Message::CommentPosted {
+                seq,
+                track_id,
+                result,
+            } => {
+                if seq != self.track_detail_seq {
+                    return Task::none();
+                }
+                self.comment_posting = false;
+                match result {
+                    Ok(comment) => {
+                        self.comment_draft.clear();
+                        self.comment_error = None;
+                        if let Some(ref mut detail) = self.active_track_detail
+                            && detail.track.id == track_id
+                        {
+                            detail.comments.insert(0, comment);
+                            detail.comment_count = detail.comment_count.saturating_add(1);
+                        }
+                        self.show_toast("Comment posted.".to_string(), None, false, false)
+                    }
+                    Err(err) => {
+                        self.comment_error = Some(err);
+                        Task::none()
+                    }
+                }
+            }
+            Message::SearchTag(tag) => {
+                self.search_query = tag;
+                self.search_tab = SearchTab::Tracks;
+                self.update(Message::SearchSubmit)
+            }
+
+            // Profile & Edit Profile
+            Message::OpenProfile(user_id) => {
+                self.account_menu_open = false;
+                self.modal = None;
+                self.navigate_to(NavRoute::Profile(user_id), true)
+            }
+            Message::ProfileLoaded { seq, result } => {
+                if seq != self.profile_seq {
+                    return Task::none();
+                }
+                self.profile_loading = false;
+                match result {
+                    Ok(profile) => {
+                        self.profile_error = None;
+                        let mut urls = Vec::new();
+                        if let Some(ref u) = profile.avatar_url {
+                            urls.push(u.clone());
+                        }
+                        if let Some(ref u) = profile.banner_url {
+                            urls.push(u.clone());
+                        }
+                        urls.extend(profile.tracks.iter().filter_map(|t| t.artwork_url.clone()));
+                        urls.extend(
+                            profile
+                                .playlists
+                                .iter()
+                                .filter_map(|p| p.artwork_url.clone()),
+                        );
+                        urls.extend(profile.likes.iter().filter_map(|t| t.artwork_url.clone()));
+                        self.active_profile = Some(profile);
+                        self.queue_artwork_fetches(urls)
+                    }
+                    Err(err) => {
+                        self.profile_error = Some(err);
+                        Task::none()
+                    }
+                }
+            }
+            Message::SelectProfileTab(tab) => {
+                self.profile_tab = tab;
+                let pos = match tab {
+                    ProfileTab::Tracks => 0.0,
+                    ProfileTab::Playlists => 1.0,
+                    ProfileTab::Likes => 2.0,
+                };
+                self.motion
+                    .profile_tab_pos
+                    .go(pos, TAB_SLIDE_DURATION, Instant::now());
+                if let Some(ref p) = self.active_profile {
+                    return match tab {
+                        ProfileTab::Playlists => {
+                            let urls: Vec<String> = p
+                                .playlists
+                                .iter()
+                                .filter_map(|pl| pl.artwork_url.clone())
+                                .collect();
+                            self.queue_artwork_fetches_dim(urls, DIM_CARD)
+                        }
+                        ProfileTab::Tracks => {
+                            let urls: Vec<String> = p
+                                .tracks
+                                .iter()
+                                .filter_map(|t| t.artwork_url.clone())
+                                .collect();
+                            self.queue_artwork_fetches_dim(urls, DIM_ROW)
+                        }
+                        ProfileTab::Likes => {
+                            let urls: Vec<String> = p
+                                .likes
+                                .iter()
+                                .filter_map(|t| t.artwork_url.clone())
+                                .collect();
+                            self.queue_artwork_fetches_dim(urls, DIM_ROW)
+                        }
+                    };
+                }
+                Task::none()
+            }
+            Message::ToggleFollow(user_id) => {
+                if self.follow_busy {
+                    return Task::none();
+                }
+                let Some(token) = self.current_token() else {
+                    self.modal = Some(ActiveModal::SignIn);
+                    return Task::none();
+                };
+                let Some(ref mut profile) = self.active_profile else {
+                    return Task::none();
+                };
+                if profile.id != user_id {
+                    return Task::none();
+                }
+                let target_following = !profile.is_following;
+                profile.is_following = target_following;
+                if target_following {
+                    profile.followers_count = profile.followers_count.saturating_add(1);
+                } else {
+                    profile.followers_count = profile.followers_count.saturating_sub(1);
+                }
+                self.follow_busy = true;
+                let client = self.sc_client.clone();
+                Task::perform(
+                    async move {
+                        client
+                            .toggle_follow(user_id as i64, target_following, &token)
+                            .await
+                            .map(|_| ())
+                            .map_err(|e| redact_credentials_in_text(&e.to_string()))
+                    },
+                    move |result| Message::FollowToggled {
+                        user_id,
+                        target_following,
+                        result,
+                    },
+                )
+            }
+            Message::FollowToggled {
+                user_id,
+                target_following,
+                result,
+            } => {
+                self.follow_busy = false;
+                if let Err(err) = result {
+                    if let Some(ref mut profile) = self.active_profile
+                        && profile.id == user_id
+                    {
+                        profile.is_following = !target_following;
+                        if target_following {
+                            profile.followers_count = profile.followers_count.saturating_sub(1);
+                        } else {
+                            profile.followers_count = profile.followers_count.saturating_add(1);
+                        }
+                    }
+                    return self.show_toast(
+                        format!("Could not update follow: {err}"),
+                        None,
+                        false,
+                        true,
+                    );
+                }
+                Task::none()
+            }
+            Message::DraftProfileUsernameChanged(v) => {
+                self.draft_profile_username = v;
+                Task::none()
+            }
+            Message::DraftProfileCityChanged(v) => {
+                self.draft_profile_city = v;
+                Task::none()
+            }
+            Message::DraftProfileCountryChanged(v) => {
+                self.draft_profile_country = v;
+                Task::none()
+            }
+            Message::DraftProfileBioChanged(v) => {
+                self.draft_profile_bio = v;
+                Task::none()
+            }
+            Message::PickProfileAvatar => pick_profile_image_task("avatar"),
+            Message::PickProfileBanner => pick_profile_image_task("banner"),
+            Message::ProfileImagePicked { kind, result } => match result {
+                Ok(Some(picked)) => {
+                    self.edit_profile_error = None;
+                    if kind == "avatar" {
+                        self.draft_profile_avatar = Some(picked);
+                    } else {
+                        self.draft_profile_banner = Some(picked);
+                    }
+                    Task::none()
+                }
+                Ok(None) => Task::none(),
+                Err(err) => {
+                    self.edit_profile_error = Some(err);
+                    Task::none()
+                }
+            },
+            Message::SubmitEditProfile => {
+                let Some(token) = self.current_token() else {
+                    self.modal = Some(ActiveModal::SignIn);
+                    return Task::none();
+                };
+                self.edit_profile_saving = true;
+                self.edit_profile_error = None;
+                let fields = ProfileUpdateFields {
+                    username: Some(self.draft_profile_username.clone()),
+                    first_name: None,
+                    last_name: None,
+                    city: Some(self.draft_profile_city.clone()),
+                    country: Some(self.draft_profile_country.clone()),
+                    description: Some(self.draft_profile_bio.clone()),
+                };
+                let avatar_data = self.draft_profile_avatar.as_ref().map(|p| p.data_url.clone());
+                let banner_data = self.draft_profile_banner.as_ref().map(|p| p.data_url.clone());
+                let client = self.sc_client.clone();
+                Task::perform(
+                    async move {
+                        client
+                            .update_profile(fields, &token)
+                            .await
+                            .map_err(|e| redact_credentials_in_text(&e.to_string()))?;
+                        if let Some(av) = avatar_data {
+                            client
+                                .upload_profile_image("avatar", &av, &token)
+                                .await
+                                .map_err(|e| redact_credentials_in_text(&e.to_string()))?;
+                        }
+                        if let Some(bn) = banner_data {
+                            client
+                                .upload_profile_image("banner", &bn, &token)
+                                .await
+                                .map_err(|e| redact_credentials_in_text(&e.to_string()))?;
+                        }
+                        Ok(())
+                    },
+                    Message::EditProfileSaved,
+                )
+            }
+            Message::EditProfileSaved(res) => {
+                self.edit_profile_saving = false;
+                match res {
+                    Ok(()) => {
+                        self.draft_profile_avatar = None;
+                        self.draft_profile_banner = None;
+                        self.modal = None;
+                        let mut tasks = vec![self.show_toast(
+                            "Profile updated.".to_string(),
+                            None,
+                            false,
+                            false,
+                        )];
+                        if let Some(ref me) = self.user
+                            && self.route == NavRoute::Profile(me.id)
+                        {
+                            tasks.push(self.fetch_profile_task(me.id));
+                        }
+                        Task::batch(tasks)
+                    }
+                    Err(err) => {
+                        self.edit_profile_error = Some(err);
+                        Task::none()
+                    }
+                }
+            }
+
+            // Search
+            Message::SearchQueryChanged(q) => {
+                self.search_query = q;
+                self.search_seq = self.search_seq.wrapping_add(1);
+                let seq = self.search_seq;
+                if !self.search_query.trim().is_empty() {
+                    if self.route != NavRoute::Search {
+                        push_history(&mut self.history_back, &mut self.history_forward, self.route.clone());
+                        self.route = NavRoute::Search;
+                    }
+                    self.search_loading = true;
+                    Task::perform(
+                        async move {
+                            tokio::time::sleep(Duration::from_millis(SEARCH_DEBOUNCE_MS)).await;
+                            seq
+                        },
+                        Message::SearchDebounceFired,
+                    )
+                } else {
+                    self.search_loading = false;
+                    self.search_results = SearchResults::default();
+                    self.search_error = None;
+                    Task::none()
+                }
+            }
+            Message::SearchDebounceFired(seq) => {
+                if seq != self.search_seq {
+                    return Task::none();
+                }
+                self.run_search_task(seq)
+            }
+            Message::SearchSubmit => {
+                self.search_seq = self.search_seq.wrapping_add(1);
+                let seq = self.search_seq;
+                if self.search_query.trim().is_empty() {
+                    return Task::none();
+                }
+                if self.route != NavRoute::Search {
+                    push_history(&mut self.history_back, &mut self.history_forward, self.route.clone());
+                    self.route = NavRoute::Search;
+                }
+                self.run_search_task(seq)
+            }
+            Message::SearchLoaded { seq, result } => {
+                if seq != self.search_seq {
+                    return Task::none();
+                }
+                self.search_loading = false;
+                match result {
+                    Ok(res) => {
+                        self.search_error = None;
+                        let mut urls: Vec<String> = res
+                            .tracks
+                            .iter()
+                            .filter_map(|t| t.artwork_url.clone())
+                            .collect();
+                        urls.extend(res.playlists.iter().filter_map(|p| p.artwork_url.clone()));
+                        urls.extend(res.artists.iter().filter_map(|a| a.avatar_url.clone()));
+                        self.search_results = res;
+                        self.queue_artwork_fetches(urls)
+                    }
+                    Err(err) => {
+                        self.search_error = Some(err);
+                        Task::none()
+                    }
+                }
+            }
+            Message::SelectSearchTab(tab) => {
+                self.search_tab = tab;
+                let pos = match tab {
+                    SearchTab::Tracks => 0.0,
+                    SearchTab::Playlists => 1.0,
+                    SearchTab::Artists => 2.0,
+                };
+                self.motion
+                    .search_tab_pos
+                    .go(pos, TAB_SLIDE_DURATION, Instant::now());
+                match tab {
+                    SearchTab::Playlists => {
+                        let urls: Vec<String> = self
+                            .search_results
+                            .playlists
+                            .iter()
+                            .filter_map(|pl| pl.artwork_url.clone())
+                            .collect();
+                        self.queue_artwork_fetches_dim(urls, DIM_CARD)
+                    }
+                    SearchTab::Artists => {
+                        let urls: Vec<String> = self
+                            .search_results
+                            .artists
+                            .iter()
+                            .filter_map(|a| a.avatar_url.clone())
+                            .collect();
+                        self.queue_artwork_fetches_dim(urls, DIM_CARD)
+                    }
+                    SearchTab::Tracks => {
+                        let urls: Vec<String> = self
+                            .search_results
+                            .tracks
+                            .iter()
+                            .filter_map(|t| t.artwork_url.clone())
+                            .collect();
+                        self.queue_artwork_fetches_dim(urls, DIM_ROW)
+                    }
+                }
+            }
+
+            // Playback & queue
+            Message::PlayTracks {
+                tracks,
+                start_index,
+            } => {
+                if tracks.is_empty() {
+                    return Task::none();
+                }
+                let start_index = start_index.min(tracks.len() - 1);
+                let infos: Vec<TrackInfo> = tracks.iter().map(UiTrack::to_track_info).collect();
+                let target_track = tracks.get(start_index).cloned();
+                tracing::info!(
+                    track_id = target_track.as_ref().map(|t| t.id),
+                    title = target_track.as_ref().map(|t| t.title.as_str()).unwrap_or(""),
+                    queue_len = tracks.len(),
+                    start_index,
+                    "ui PlayTracks"
+                );
+                self.queue_tracks = tracks;
+                self.queue_current_index = Some(start_index);
+                self.pending_play_track_id = target_track.as_ref().map(|t| t.id);
+                self.pending_seek_after_play = None;
+                self.consecutive_drm_skips = 0;
+                self.waveform_play_seq = self.waveform_play_seq.wrapping_add(1);
+                self.audio_level = 0.0;
+                self.visual_level = 0.0;
+                reset_track_progress(
+                    &mut self.player_snapshot,
+                    &mut self.waveform_track_id,
+                    &mut self.waveform_peaks,
+                );
+                if let Some(ref tr) = target_track {
+                    self.player_snapshot.track = Some(tr.to_track_info());
+                    self.player_snapshot.duration = Duration::from_millis(tr.duration_ms);
+                    self.player_snapshot.position = Duration::ZERO;
+                    self.player_snapshot.state = PlayerState::Buffering;
+                }
+                let mut tasks = Vec::new();
+                if let Some(ref engine) = self.audio {
+                    let eng = engine.clone();
+                    tasks.push(Task::perform(
+                        async move {
+                            let _ = eng.play_queue(infos, start_index).await;
+                        },
+                        |()| Message::Noop,
+                    ));
+                }
+                if let Some(tr) = target_track {
+                    tasks.push(self.prepare_active_track_visuals(&tr));
+                }
+                Task::batch(tasks)
+            }
+            Message::ShufflePlayTracks(mut tracks) => {
+                if tracks.is_empty() {
+                    return Task::none();
+                }
+                // Simple deterministic-free Fisher-Yates shuffle seeded from current instant.
+                let seed = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos() as u64)
+                    .unwrap_or(0x9e37_79b9_7f4a_7c15);
+                let mut state = seed;
+                for i in (1..tracks.len()).rev() {
+                    state = state
+                        .wrapping_mul(6_364_136_223_846_793_005)
+                        .wrapping_add(1_442_695_040_888_963_407);
+                    let j = (state as usize) % (i + 1);
+                    tracks.swap(i, j);
+                }
+                self.player_snapshot.shuffle = true;
+                self.motion.set_shuffle(true, Instant::now());
+                let set_shuffle = self.send_audio(PlayerCommand::SetShuffle(true));
+                let play = self.update(Message::PlayTracks {
+                    tracks,
+                    start_index: 0,
+                });
+                Task::batch([set_shuffle, play])
+            }
+            Message::PlayQueueIndex(index) => {
+                let tracks = self.queue_tracks.clone();
+                if index < tracks.len() {
+                    return self.update(Message::PlayTracks {
+                        tracks,
+                        start_index: index,
+                    });
+                }
+                Task::none()
+            }
+            Message::RemoveQueueIndex(index) => {
+                if index >= self.queue_tracks.len() {
+                    return Task::none();
+                }
+                let was_current = self.queue_current_index == Some(index);
+                self.queue_tracks.remove(index);
+                if self.queue_tracks.is_empty() {
+                    self.queue_current_index = None;
+                    return self.send_audio(PlayerCommand::Stop);
+                }
+                let next_idx = if was_current {
+                    index.min(self.queue_tracks.len() - 1)
+                } else {
+                    self.queue_current_index
+                        .map(|c| if index < c { c - 1 } else { c })
+                        .unwrap_or(0)
+                };
+                self.queue_current_index = Some(next_idx);
+                if was_current {
+                    let tracks = self.queue_tracks.clone();
+                    return self.update(Message::PlayTracks {
+                        tracks,
+                        start_index: next_idx,
+                    });
+                }
+                Task::none()
+            }
+            Message::ClearQueue => {
+                self.queue_tracks.clear();
+                self.queue_current_index = None;
+                self.pending_play_track_id = None;
+                self.pending_seek_after_play = None;
+                self.consecutive_drm_skips = 0;
+                self.waveform_play_seq = self.waveform_play_seq.wrapping_add(1);
+                self.audio_level = 0.0;
+                self.visual_level = 0.0;
+                self.motion.set_playing(false, false, Instant::now());
+                reset_track_progress(
+                    &mut self.player_snapshot,
+                    &mut self.waveform_track_id,
+                    &mut self.waveform_peaks,
+                );
+                self.send_audio(PlayerCommand::Stop)
+            }
+            Message::TogglePlayPause => match self.player_snapshot.state {
+                PlayerState::Playing => {
+                    self.motion.set_playing(false, true, Instant::now());
+                    self.send_audio(PlayerCommand::Pause)
+                }
+                PlayerState::Paused => {
+                    self.motion.set_playing(true, true, Instant::now());
+                    self.send_audio(PlayerCommand::Resume)
+                }
+                _ => {
+                    if let Some(idx) = self.queue_current_index {
+                        self.motion.set_playing(true, true, Instant::now());
+                        self.update(Message::PlayQueueIndex(idx))
+                    } else {
+                        Task::none()
+                    }
+                }
+            },
+            Message::NextTrack => {
+                self.pending_play_track_id = None;
+                self.consecutive_drm_skips = 0;
+                self.send_audio(PlayerCommand::Next)
+            }
+            Message::PrevTrack => {
+                self.pending_play_track_id = None;
+                self.consecutive_drm_skips = 0;
+                self.send_audio(PlayerCommand::Prev)
+            }
+            Message::ToggleShuffle => {
+                let next = !self.player_snapshot.shuffle;
+                self.player_snapshot.shuffle = next;
+                self.motion.set_shuffle(next, Instant::now());
+                self.send_audio(PlayerCommand::SetShuffle(next))
+            }
+            Message::CycleRepeat => {
+                let next = match self.player_snapshot.repeat {
+                    RepeatMode::Off => RepeatMode::All,
+                    RepeatMode::All => RepeatMode::One,
+                    RepeatMode::One => RepeatMode::Off,
+                };
+                self.player_snapshot.repeat = next;
+                self.motion
+                    .set_repeat(next != RepeatMode::Off, Instant::now());
+                self.send_audio(PlayerCommand::SetRepeat(next))
+            }
+            Message::SeekRequested(pos) => {
+                let clamped = if self.player_snapshot.duration.is_zero() {
+                    pos
+                } else {
+                    pos.min(self.player_snapshot.duration)
+                };
+                self.player_snapshot.position = clamped;
+                if let Some(ref track) = self.player_snapshot.track {
+                    let playing = self.player_snapshot.state == PlayerState::Playing;
+                    if playing {
+                        self.push_discord_update(track, true, clamped, self.player_snapshot.duration);
+                    }
+                    self.native.update_media(SmtcUpdate {
+                        track_id: track.id,
+                        title: &track.title,
+                        artist: &track.artist,
+                        cover_url: track.artwork_url.as_deref(),
+                        duration: self.player_snapshot.duration,
+                        position: clamped,
+                        state: if playing {
+                            SmtcState::Playing
+                        } else {
+                            SmtcState::Paused
+                        },
+                    });
+                }
+                self.send_audio(PlayerCommand::Seek(clamped))
+            }
+            Message::VolumeChanged(v) => {
+                let clamped = v.clamp(0.0, 1.0);
+                self.volume = clamped;
+                self.muted = clamped <= 0.001;
+                if clamped > 0.05 {
+                    self.last_nonzero_volume = clamped;
+                }
+                self.send_audio(PlayerCommand::SetVolume(clamped))
+            }
+            Message::ToggleMute => {
+                self.muted = !self.muted;
+                let target = if self.muted {
+                    0.0
+                } else {
+                    self.last_nonzero_volume.max(0.2)
+                };
+                self.volume = target;
+                self.send_audio(PlayerCommand::SetVolume(target))
+            }
+            Message::AudioEvent(ev) => self.handle_audio_event(ev),
+            Message::AudioLagged(skipped) => {
+                tracing::warn!(skipped, "handling audio broadcast lag via engine resync");
+                self.resync_from_engine()
+            }
+            Message::WaveformLoaded {
+                play_seq,
+                track_id,
+                peaks,
+            } => {
+                let applied = play_seq == self.waveform_play_seq
+                    && self.player_snapshot.state != PlayerState::DrmBlocked
+                    && (self.waveform_track_id == Some(track_id)
+                        || self.player_snapshot.track.as_ref().map(|t| t.id) == Some(track_id));
+                tracing::info!(
+                    track_id,
+                    play_seq,
+                    expected_seq = self.waveform_play_seq,
+                    peaks_len = peaks.len(),
+                    applied,
+                    "ui WaveformLoaded"
+                );
+                if applied {
+                    let has_peaks = !peaks.is_empty();
+                    self.waveform_track_id = Some(track_id);
+                    self.waveform_peaks = peaks;
+                    if has_peaks {
+                        let now = Instant::now();
+                        self.motion.start_waveform_reveal(false, now);
+                        if self.route == NavRoute::TrackDetail(track_id) {
+                            self.motion.start_waveform_reveal(true, now);
+                        }
+                    }
+                }
+                Task::none()
+            }
+            Message::WaveformHoverChanged { is_detail, hovered } => {
+                self.motion
+                    .set_waveform_hovered(is_detail, hovered, Instant::now());
+                Task::none()
+            }
+
+            Message::ArtworkLoaded { url, artwork } => {
+                match artwork {
+                    Some(decoded) => {
+                        let accent = decoded.accent_rgb;
+                        let is_active_cover = self
+                            .player_snapshot
+                            .track
+                            .as_ref()
+                            .and_then(|t| t.artwork_url.as_deref())
+                            == Some(url.as_str());
+                        self.artwork.insert(decoded);
+                        if is_active_cover {
+                            self.set_ambient_color(accent);
+                        }
+                    }
+                    None => self.artwork.finish_failed(&url),
+                }
+                Task::none()
+            }
+
+            // Likes & playlists mutations
+            Message::ToggleLike(track_id) => {
+                let Some(profile) = self.user.clone() else {
+                    self.modal = Some(ActiveModal::SignIn);
+                    return Task::none();
+                };
+                let Some(token) = self.current_token() else {
+                    self.modal = Some(ActiveModal::SignIn);
+                    return Task::none();
+                };
+                let target_liked = !self.liked_ids.contains(&track_id);
+                if target_liked {
+                    self.liked_ids.insert(track_id);
+                } else {
+                    self.liked_ids.remove(&track_id);
+                }
+                self.motion
+                    .trigger_like_pop(track_id, target_liked, Instant::now());
+                let client = self.sc_client.clone();
+                Task::perform(
+                    async move {
+                        client
+                            .toggle_like(profile.id, track_id, target_liked, &token)
+                            .await
+                            .map(|_| ())
+                            .map_err(|e| redact_credentials_in_text(&e.to_string()))
+                    },
+                    move |result| Message::LikeToggled {
+                        track_id,
+                        target_liked,
+                        result,
+                    },
+                )
+            }
+            Message::LikeToggled {
+                track_id,
+                target_liked,
+                result,
+            } => {
+                if let Err(err) = result {
+                    if target_liked {
+                        self.liked_ids.remove(&track_id);
+                    } else {
+                        self.liked_ids.insert(track_id);
+                    }
+                    if is_datadome_error(&err) {
+                        return self.show_datadome_toast(
+                            "DataDome blocked like — paste datadome cookie in Settings -> Advanced",
+                        );
+                    }
+                    return self.show_toast(
+                        format!("Could not update like: {err}"),
+                        None,
+                        false,
+                        true,
+                    );
+                }
+                Task::none()
+            }
+            Message::AddPlaylistFilterChanged(f) => {
+                self.add_playlist_filter = f;
+                Task::none()
+            }
+            Message::ToggleNewPlaylistCreator => {
+                self.new_playlist_open = !self.new_playlist_open;
+                self.add_playlist_error = None;
+                Task::none()
+            }
+            Message::NewPlaylistTitleChanged(t) => {
+                self.new_playlist_title = t;
+                Task::none()
+            }
+            Message::NewPlaylistPublicChanged(p) => {
+                self.new_playlist_public = p;
+                Task::none()
+            }
+            Message::SubmitNewPlaylist(track_id) => {
+                let Some(token) = self.current_token() else {
+                    self.modal = Some(ActiveModal::SignIn);
+                    return Task::none();
+                };
+                let title = self.new_playlist_title.trim().to_string();
+                if title.is_empty() {
+                    self.add_playlist_error = Some("Enter a playlist title.".to_string());
+                    return Task::none();
+                }
+                let is_public = self.new_playlist_public;
+                self.add_playlist_busy = true;
+                self.add_playlist_error = None;
+                let client = self.sc_client.clone();
+                Task::perform(
+                    async move {
+                        client
+                            .create_playlist(&title, is_public, Some(track_id as i64), &token)
+                            .await
+                            .map(|_| format!("Created playlist \"{title}\" and added track."))
+                            .map_err(|e| redact_credentials_in_text(&e.to_string()))
+                    },
+                    Message::PlaylistCreated,
+                )
+            }
+            Message::PlaylistCreated(res) => {
+                self.add_playlist_busy = false;
+                match res {
+                    Ok(msg) => {
+                        self.modal = None;
+                        self.new_playlist_open = false;
+                        self.new_playlist_title.clear();
+                        Task::batch([
+                            self.show_toast(msg, None, false, false),
+                            self.fetch_library_task(),
+                        ])
+                    }
+                    Err(err) => {
+                        if is_datadome_error(&err) {
+                            self.add_playlist_error = Some(
+                                "DataDome blocked playlist edit — paste datadome cookie in Settings -> Advanced."
+                                    .to_string(),
+                            );
+                            return self.show_datadome_toast(
+                                "DataDome blocked playlist edit — paste datadome cookie in Settings -> Advanced",
+                            );
+                        }
+                        self.add_playlist_error = Some(err);
+                        Task::none()
+                    }
+                }
+            }
+            Message::ConfirmAddToPlaylist {
+                playlist_id,
+                track_id,
+            } => {
+                let Some(token) = self.current_token() else {
+                    self.modal = Some(ActiveModal::SignIn);
+                    return Task::none();
+                };
+                self.modal = None;
+                let client = self.sc_client.clone();
+                Task::perform(
+                    async move {
+                        client
+                            .add_track_to_playlist(playlist_id, track_id as i64, &token)
+                            .await
+                            .map(|_| "Added track to playlist.".to_string())
+                            .map_err(|e| redact_credentials_in_text(&e.to_string()))
+                    },
+                    Message::AddedToPlaylist,
+                )
+            }
+            Message::AddedToPlaylist(res) => match res {
+                Ok(msg) => Task::batch([
+                    self.show_toast(msg, None, false, false),
+                    self.fetch_library_task(),
+                ]),
+                Err(err) => {
+                    if is_datadome_error(&err) {
+                        self.show_datadome_toast(
+                            "DataDome blocked playlist edit — paste datadome cookie in Settings -> Advanced",
+                        )
+                    } else {
+                        self.show_toast(err, None, false, true)
+                    }
+                }
+            },
+
+            // Auth
+            Message::TokenInputChanged(val) => {
+                self.token_input = val;
+                Task::none()
+            }
+            Message::ToggleTokenReveal => {
+                self.token_revealed = !self.token_revealed;
+                Task::none()
+            }
+            Message::SubmitToken => {
+                let clean = normalize_oauth_token(&self.token_input);
+                if clean.is_empty() || clean.chars().any(|c| c.is_control() || c.is_whitespace()) {
+                    self.auth_error =
+                        Some("Paste a valid oauth_token cookie value without spaces.".to_string());
+                    return Task::none();
+                }
+                self.auth_busy = true;
+                self.auth_error = None;
+                let client = self.sc_client.clone();
+                Task::perform(
+                    async move {
+                        let result = client
+                            .get_me_checked(&clean)
+                            .await
+                            .and_then(|json| {
+                                parse_user_profile(&json).ok_or_else(|| {
+                                    GetMeError::Recoverable(
+                                        "profile response missing user id".to_string(),
+                                    )
+                                })
+                            });
+                        (clean, result)
+                    },
+                    |(token, result)| Message::TokenVerified { token, result },
+                )
+            }
+            Message::TokenVerified { token, result } => {
+                self.auth_busy = false;
+                match result {
+                    Ok(profile) => {
+                        self.auth_epoch = self.auth_epoch.wrapping_add(1);
+                        let avatar_opt = profile.avatar_url.clone();
+                        self.user = Some(profile);
+                        self.token_input.clear();
+                        self.token_revealed = false;
+                        self.auth_error = None;
+                        self.modal = None;
+
+                        let to_save = self.settings.write().ok().map(|mut s| {
+                            s.oauth_token = Some(token);
+                            s.clone()
+                        });
+                        self.sc_client.clear_user_cache();
+
+                        let mut tasks = vec![
+                            self.fetch_discover_task(),
+                            self.fetch_library_task(),
+                            self.fetch_feed_page_task(None, false),
+                            self.show_toast("Signed in to SoundCloud.".to_string(), None, false, false),
+                        ];
+                        if let (Some(path), Some(cfg)) = (self.settings_path.clone(), to_save) {
+                            tasks.push(Task::perform(
+                                async move { AppSettings::save_to_path_async(path, cfg).await },
+                                |_| Message::Noop,
+                            ));
+                        }
+                        if let Some(av) = avatar_opt {
+                            tasks.push(self.queue_artwork_fetches_dim(vec![av], DIM_ROW));
+                        }
+                        Task::batch(tasks)
+                    }
+                    Err(err) => {
+                        self.auth_error = Some(redact_credentials_in_text(&err.to_string()));
+                        Task::none()
+                    }
+                }
+            }
+            Message::SessionChecked(res) => match res {
+                Ok(Some(profile)) => {
+                    let av = profile.avatar_url.clone();
+                    self.user = Some(profile);
+                    let mut tasks = vec![
+                        self.fetch_library_task(),
+                        self.fetch_feed_page_task(None, false),
+                    ];
+                    if let Some(url) = av {
+                        tasks.push(self.queue_artwork_fetches_dim(vec![url], DIM_ROW));
+                    }
+                    Task::batch(tasks)
+                }
+                Ok(None) => {
+                    // Explicit confirmed HTTP 401 cleared token in sc-core.
+                    self.user = None;
+                    self.show_toast(
+                        "Session expired — sign in again with oauth_token".to_string(),
+                        None,
+                        false,
+                        true,
+                    )
+                }
+                Err(err) => self.show_toast(
+                    format!(
+                        "Could not verify saved session (token kept): {}",
+                        redact_credentials_in_text(&err.to_string())
+                    ),
+                    None,
+                    false,
+                    true,
+                ),
+            },
+            Message::SignOut => {
+                self.auth_epoch = self.auth_epoch.wrapping_add(1);
+                self.feed_seq = self.feed_seq.wrapping_add(1);
+                self.user = None;
+                self.account_menu_open = false;
+                self.token_input.clear();
+                self.likes.clear();
+                self.liked_ids.clear();
+                self.playlists.clear();
+                self.sync_sidebar_pill(Instant::now());
+                self.feed_tracks.clear();
+                self.feed_next_href = None;
+                self.modal = None;
+                self.sc_client.clear_user_cache();
+
+                let to_save = self.settings.write().ok().map(|mut s| {
+                    s.oauth_token = None;
+                    s.clone()
+                });
+                let mut tasks = vec![
+                    self.fetch_discover_task(),
+                    self.show_toast("Signed out.".to_string(), None, false, false),
+                ];
+                if let (Some(path), Some(cfg)) = (self.settings_path.clone(), to_save) {
+                    tasks.push(Task::perform(
+                        async move { AppSettings::save_to_path_async(path, cfg).await },
+                        |_| Message::Noop,
+                    ));
+                }
+                Task::batch(tasks)
+            }
+
+            // Settings
+            Message::DraftThemeChanged(t) => {
+                self.draft_theme = t;
+                self.motion.theme_seg_pos.go(
+                    if t == ThemeMode::Amoled { 1.0 } else { 0.0 },
+                    TAB_SLIDE_DURATION,
+                    Instant::now(),
+                );
+                self.native
+                    .apply_window_border(Some(native::border_rgb_for_theme(t)));
+                Task::none()
+            }
+            Message::DraftProxyEnabledChanged(b) => {
+                self.draft_proxy_enabled = b;
+                Task::none()
+            }
+            Message::DraftProxySchemeSelected(scheme) => {
+                self.draft_proxy_url = rewrite_proxy_scheme(&self.draft_proxy_url, scheme);
+                self.motion.proxy_seg_pos.go(
+                    proxy_scheme_index(&self.draft_proxy_url),
+                    TAB_SLIDE_DURATION,
+                    Instant::now(),
+                );
+                Task::none()
+            }
+            Message::DraftProxyUrlChanged(u) => {
+                self.draft_proxy_url = u;
+                self.motion.proxy_seg_pos.go(
+                    proxy_scheme_index(&self.draft_proxy_url),
+                    TAB_SLIDE_DURATION,
+                    Instant::now(),
+                );
+                Task::none()
+            }
+            Message::ToggleProxyReveal => {
+                self.draft_proxy_revealed = !self.draft_proxy_revealed;
+                Task::none()
+            }
+            Message::DraftDiscordEnabledChanged(b) => {
+                self.draft_discord_enabled = b;
+                Task::none()
+            }
+            Message::DraftMinimizeToTrayChanged(b) => {
+                self.draft_minimize_to_tray = b;
+                Task::none()
+            }
+            Message::DraftYtdlpFallbackChanged(b) => {
+                self.draft_ytdlp_fallback = b;
+                Task::none()
+            }
+            Message::YtdlpProbed(status) => {
+                tracing::info!(
+                    available = status.available,
+                    version = ?status.version,
+                    source = ?status.source.map(|s| s.label()),
+                    "yt-dlp probed"
+                );
+                self.ytdlp_status = status;
+                Task::none()
+            }
+            Message::DownloadYtdlp => {
+                if self.ytdlp_downloading {
+                    return Task::none();
+                }
+                self.ytdlp_downloading = true;
+                self.settings_error = None;
+                let proxy_enabled = self.proxy_enabled;
+                let proxy_url = self.proxy_url.clone();
+                Task::perform(
+                    async move {
+                        download_or_update_ytdlp(proxy_enabled, &proxy_url)
+                            .await
+                            .map_err(|e| redact_credentials_in_text(&e.to_string()))
+                    },
+                    Message::YtdlpDownloadFinished,
+                )
+            }
+            Message::YtdlpDownloadFinished(res) => {
+                self.ytdlp_downloading = false;
+                match res {
+                    Ok(status) => {
+                        let ver = status.version.clone().unwrap_or_else(|| "latest".to_string());
+                        tracing::info!(
+                            version = %ver,
+                            source = ?status.source.map(|s| s.label()),
+                            "yt-dlp downloaded and verified"
+                        );
+                        self.ytdlp_status = status;
+                        self.ytdlp_bot_check_seen = false;
+                        self.show_toast(
+                            format!("yt-dlp {ver} installed and verified."),
+                            None,
+                            false,
+                            false,
+                        )
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "yt-dlp download failed");
+                        self.settings_error = Some(format!("yt-dlp download failed: {err}"));
+                        self.show_toast(
+                            format!("yt-dlp download failed: {err}"),
+                            None,
+                            false,
+                            true,
+                        )
+                    }
+                }
+            }
+            Message::DraftAudioDeviceChanged(d) => {
+                self.draft_audio_device = d;
+                Task::none()
+            }
+            Message::ToggleAdvancedSettings => {
+                self.draft_advanced_open = !self.draft_advanced_open;
+                Task::none()
+            }
+            Message::DraftDatadomeChanged(val) => {
+                self.draft_datadome_input = val;
+                self.draft_datadome_dirty = true;
+                Task::none()
+            }
+            Message::TestProxy => {
+                self.proxy_test_seq = self.proxy_test_seq.wrapping_add(1);
+                let seq = self.proxy_test_seq;
+                self.proxy_testing = true;
+                self.proxy_test_result = None;
+                let client = self.sc_client.clone();
+                let url = self.draft_proxy_url.trim().to_string();
+                Task::perform(
+                    async move {
+                        let details = client.test_proxy(Some(url.as_str())).await;
+                        (seq, details)
+                    },
+                    |(seq, details)| Message::ProxyTested { seq, details },
+                )
+            }
+            Message::ProxyTested { seq, details } => {
+                if seq != self.proxy_test_seq {
+                    return Task::none();
+                }
+                self.proxy_testing = false;
+                self.proxy_test_result = Some(details);
+                Task::none()
+            }
+            Message::SaveSettings => {
+                if self.settings_saving {
+                    return Task::none();
+                }
+                if self.draft_proxy_enabled
+                    && let Err(err) = validate_proxy_url(&self.draft_proxy_url)
+                {
+                    self.settings_error = Some(redact_credentials_in_text(&err.to_string()));
+                    return Task::none();
+                }
+
+                let draft_theme = self.draft_theme;
+                let draft_proxy_enabled = self.draft_proxy_enabled;
+                let draft_proxy_url = self.draft_proxy_url.clone();
+                let draft_discord_enabled = self.draft_discord_enabled;
+                let draft_minimize_to_tray = self.draft_minimize_to_tray;
+                let draft_ytdlp_fallback = self.draft_ytdlp_fallback;
+                let draft_audio_device = self.draft_audio_device.clone();
+                let current_volume = self.volume;
+                let dd_dirty = self.draft_datadome_dirty;
+                let dd_input = self.draft_datadome_input.clone();
+
+                self.settings_saving = true;
+                self.settings_error = None;
+                self.settings_save_seq = self.settings_save_seq.wrapping_add(1);
+                let seq = self.settings_save_seq;
+
+                let client = self.sc_client.clone();
+                let settings_arc = Arc::clone(&self.settings);
+                let path_opt = self.settings_path.clone();
+                Task::perform(
+                    async move {
+                        // Validate proxy client construction before writing disk or mutating live state.
+                        let _validated =
+                            sc_core::build_http_client(draft_proxy_enabled, &draft_proxy_url)
+                                .map_err(|e| redact_credentials_in_text(&e.to_string()))?;
+
+                        // Re-read latest settings so concurrent oauth_token / client_id updates survive.
+                        let latest = settings_arc
+                            .read()
+                            .map(|s| s.clone())
+                            .unwrap_or_default();
+                        let mut next = latest.clone();
+                        next.theme = draft_theme;
+                        next.proxy_enabled = draft_proxy_enabled;
+                        next.proxy_url = draft_proxy_url;
+                        next.discord_rpc_enabled = draft_discord_enabled;
+                        next.minimize_to_tray = draft_minimize_to_tray;
+                        next.ytdlp_fallback_enabled = draft_ytdlp_fallback;
+                        next.audio_device = draft_audio_device;
+                        next.volume = current_volume;
+                        next.validate_and_sanitize();
+                        preserve_server_managed_fields(&mut next, &latest);
+
+                        if dd_dirty {
+                            let clean = normalize_datadome_cookie(&dd_input);
+                            next.datadome_cookie = (!clean.is_empty()).then_some(clean);
+                        }
+
+                        if let Some(path) = path_opt {
+                            AppSettings::save_to_path_async(path, next.clone())
+                                .await
+                                .map_err(|e| redact_credentials_in_text(&e.to_string()))?;
+                        }
+
+                        // Persist committed state before swapping the live client so failures never diverge.
+                        client
+                            .rebuild_client(next.proxy_enabled, &next.proxy_url)
+                            .await
+                            .map_err(|e| redact_credentials_in_text(&e.to_string()))?;
+                        if let Ok(mut guard) = settings_arc.write() {
+                            let current = guard.clone();
+                            preserve_server_managed_fields(&mut next, &current);
+                            if dd_dirty {
+                                let clean = normalize_datadome_cookie(&dd_input);
+                                next.datadome_cookie = (!clean.is_empty()).then_some(clean);
+                            }
+                            *guard = next.clone();
+                        }
+                        Ok(next)
+                    },
+                    move |result| Message::SettingsSaved { seq, result },
+                )
+            }
+            Message::SettingsSaved { seq, result } => {
+                if seq != self.settings_save_seq {
+                    return Task::none();
+                }
+                self.settings_saving = false;
+                match result {
+                    Ok(saved) => {
+                        let device_changed = self.applied_audio_device != saved.audio_device;
+                        self.applied_audio_device.clone_from(&saved.audio_device);
+                        let theme_changed = self.theme_mode != saved.theme;
+                        self.theme_mode = saved.theme;
+                        if theme_changed {
+                            self.rebuild_glow_texture();
+                        }
+                        self.proxy_enabled = saved.proxy_enabled;
+                        self.proxy_url = saved.proxy_url;
+                        self.discord_enabled = saved.discord_rpc_enabled;
+                        self.minimize_to_tray = saved.minimize_to_tray;
+                        self.draft_ytdlp_fallback = saved.ytdlp_fallback_enabled;
+                        self.ytdlp_bot_check_seen = false;
+                        self.native
+                            .apply_window_border(Some(native::border_rgb_for_theme(saved.theme)));
+                        self.discord.set_enabled(saved.discord_rpc_enabled);
+                        if !saved.discord_rpc_enabled {
+                            self.discord.clear();
+                        }
+                        self.discord_status = self.discord.status();
+                        self.draft_proxy_revealed = false;
+                        self.draft_datadome_input.clear();
+                        self.draft_datadome_dirty = false;
+                        self.modal = None;
+                        self.settings_error = None;
+                        // Avoid tearing down and recreating the active cpal stream when only
+                        // proxy/theme/behavior settings changed.
+                        let clear_alt_task = self.send_audio(PlayerCommand::ClearFallbackCache);
+                        let dev_task = if device_changed {
+                            self.send_audio(PlayerCommand::SetOutputDevice(saved.audio_device))
+                        } else {
+                            Task::none()
+                        };
+                        Task::batch([
+                            clear_alt_task,
+                            dev_task,
+                            self.show_toast(
+                                "Settings saved (proxy reloaded).".to_string(),
+                                None,
+                                false,
+                                false,
+                            ),
+                        ])
+                    }
+                    Err(err) => {
+                        self.settings_error = Some(err);
+                        Task::none()
+                    }
+                }
+            }
+
+            Message::DismissToast => {
+                self.toast = None;
+                Task::none()
+            }
+            Message::ToastTimerFired(seq) => {
+                if seq == self.toast_seq {
+                    self.toast = None;
+                }
+                Task::none()
+            }
+            Message::OpenExternalUrl(url) => {
+                if is_allowed_external_url(&url)
+                    && let Err(e) = open::that(&url)
+                {
+                    return self.show_toast(
+                        format!("Could not open browser: {e}"),
+                        None,
+                        false,
+                        true,
+                    );
+                }
+                Task::none()
+            }
+            Message::AnimTick(now) => {
+                let is_playing =
+                    self.player_snapshot.state == PlayerState::Playing && !self.window_hidden;
+                if is_playing {
+                    self.visual_level =
+                        canvas_widgets::smooth_energy_level(self.visual_level, self.audio_level);
+                } else {
+                    self.audio_level = 0.0;
+                    self.visual_level = 0.0;
+                }
+                self.motion.step(now, is_playing, self.visual_level);
+                Task::none()
+            }
+            Message::StatusTick => {
+                self.discord_status = self.discord.status();
+                Task::none()
+            }
+            Message::UpdateChecked(opt) => {
+                self.available_update = opt;
+                Task::none()
+            }
+        }
+    }
+
+    fn navigate_to(&mut self, route: NavRoute, record_history: bool) -> Task<Message> {
+        let route = if route == NavRoute::Library {
+            NavRoute::Likes
+        } else {
+            route
+        };
+        let route_changed = route != self.route;
+        if record_history && route_changed {
+            push_history(
+                &mut self.history_back,
+                &mut self.history_forward,
+                self.route.clone(),
+            );
+        }
+        let now = Instant::now();
+        let mut tasks = Vec::new();
+        match &route {
+            NavRoute::Likes => {
+                self.library_tab = LibraryTab::Likes;
+                self.motion
+                    .library_tab_pos
+                    .go(0.0, TAB_SLIDE_DURATION, now);
+            }
+            NavRoute::Playlists => {
+                self.library_tab = LibraryTab::Playlists;
+                self.motion
+                    .library_tab_pos
+                    .go(1.0, TAB_SLIDE_DURATION, now);
+                let urls: Vec<String> = self
+                    .playlists
+                    .iter()
+                    .filter_map(|p| p.artwork_url.clone())
+                    .collect();
+                tasks.push(self.queue_artwork_fetches_dim(urls, DIM_CARD));
+            }
+            NavRoute::Feed if self.user.is_some() && self.feed_tracks.is_empty() => {
+                tasks.push(self.fetch_feed_page_task(None, false));
+            }
+            NavRoute::Library if self.user.is_some() && self.likes.is_empty() => {
+                tasks.push(self.fetch_library_task());
+            }
+            NavRoute::Home if self.shelves.is_empty() && !self.discover_loading => {
+                tasks.push(self.fetch_discover_task());
+            }
+            NavRoute::PlaylistDetail(id) => {
+                if self
+                    .active_playlist
+                    .as_ref()
+                    .map(|p| p.id_or_urn.as_str())
+                    != Some(id.as_str())
+                {
+                    tasks.push(self.fetch_playlist_task(id.clone()));
+                }
+            }
+            NavRoute::TrackDetail(tid) => {
+                if self.active_track_detail.as_ref().map(|d| d.track.id) != Some(*tid) {
+                    tasks.push(self.fetch_track_detail_task(*tid));
+                }
+            }
+            NavRoute::Profile(uid)
+                if self.active_profile.as_ref().map(|p| p.id) != Some(*uid) =>
+            {
+                tasks.push(self.fetch_profile_task(*uid));
+            }
+            _ => {}
+        }
+        if route_changed {
+            self.motion.start_route_enter(now);
+            self.motion.set_hovered_card(None, now);
+            if matches!(self.route, NavRoute::TrackDetail(_)) {
+                self.motion.detail_waveform_hover.snap(0.0);
+            }
+        }
+        self.route = route;
+        self.sync_sidebar_pill(now);
+        Task::batch(tasks)
+    }
+
+    fn sync_sidebar_pill(&mut self, now: Instant) {
+        let target = sidebar::pill_target_for_route(&self.route, &self.playlists);
+        self.motion.set_sidebar_target(
+            target,
+            sidebar::top_nav_pill_y,
+            sidebar::playlist_pill_y,
+            now,
+        );
+    }
+
+    fn handle_native_event(&mut self, ev: NativeEvent) -> Task<Message> {
+        match ev {
+            NativeEvent::TrayToggleWindow => {
+                let show = self.window_hidden || !self.native.is_window_shown();
+                self.window_hidden = !show;
+                if !show {
+                    self.audio_level = 0.0;
+                    self.visual_level = 0.0;
+                    self.motion.settle_all();
+                }
+                self.native.set_window_visible(show);
+                Task::none()
+            }
+            NativeEvent::TrayTogglePlayPause | NativeEvent::MediaToggle => {
+                self.update(Message::TogglePlayPause)
+            }
+            NativeEvent::TrayNextTrack | NativeEvent::MediaNext => {
+                self.update(Message::NextTrack)
+            }
+            NativeEvent::MediaPrevious => self.update(Message::PrevTrack),
+            NativeEvent::MediaPlay => self.send_audio(PlayerCommand::Resume),
+            NativeEvent::MediaPause => self.send_audio(PlayerCommand::Pause),
+            NativeEvent::MediaStop => self.send_audio(PlayerCommand::Stop),
+            NativeEvent::MediaSeek(pos) => self.update(Message::SeekRequested(pos)),
+            NativeEvent::TrayQuit => self.update(Message::QuitApp),
+        }
+    }
+
+    fn handle_hotkey(&mut self, ev: Event) -> Task<Message> {
+        match ev {
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Back)) => {
+                self.update(Message::NavigateBack)
+            }
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Forward)) => {
+                self.update(Message::NavigateForward)
+            }
+            Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => match key {
+                Key::Character(c) if c.eq_ignore_ascii_case("k") && modifiers.command() => {
+                    operation::focus(titlebar::search_input_id())
+                }
+                Key::Character(c) if c.as_str() == "," && modifiers.command() => {
+                    self.update(Message::OpenSettings)
+                }
+                Key::Named(key::Named::Escape) => {
+                    if self.modal.is_some() {
+                        self.update(Message::CloseModal)
+                    } else if self.account_menu_open {
+                        self.account_menu_open = false;
+                        Task::none()
+                    } else if self.queue_open {
+                        self.queue_open = false;
+                        Task::none()
+                    } else {
+                        Task::none()
+                    }
+                }
+                Key::Named(key::Named::ArrowLeft) if modifiers.alt() => {
+                    self.update(Message::NavigateBack)
+                }
+                Key::Named(key::Named::ArrowRight) if modifiers.alt() => {
+                    self.update(Message::NavigateForward)
+                }
+                Key::Named(key::Named::Space) if self.modal.is_none() => {
+                    self.update(Message::TogglePlayPause)
+                }
+                Key::Named(key::Named::ArrowLeft) if self.modal.is_none() => {
+                    let next = self.player_snapshot.position.saturating_sub(Duration::from_secs(5));
+                    self.update(Message::SeekRequested(next))
+                }
+                Key::Named(key::Named::ArrowRight) if self.modal.is_none() => {
+                    let next = self.player_snapshot.position.saturating_add(Duration::from_secs(5));
+                    self.update(Message::SeekRequested(next))
+                }
+                Key::Named(key::Named::ArrowUp) if self.modal.is_none() => {
+                    self.update(Message::VolumeChanged((self.volume + 0.05).clamp(0.0, 1.0)))
+                }
+                Key::Named(key::Named::ArrowDown) if self.modal.is_none() => {
+                    self.update(Message::VolumeChanged((self.volume - 0.05).clamp(0.0, 1.0)))
+                }
+                _ => Task::none(),
+            },
+            _ => Task::none(),
+        }
+    }
+
+    fn auth_track_id(&self) -> Option<u64> {
+        self.audio
+            .as_ref()
+            .and_then(|e| e.snapshot().track.map(|t| t.id))
+    }
+
+    fn resync_from_engine(&mut self) -> Task<Message> {
+        let Some(ref engine) = self.audio else {
+            return Task::none();
+        };
+        let auth = engine.snapshot();
+        tracing::info!(
+            state = ?auth.state,
+            track_id = auth.track.as_ref().map(|t| t.id),
+            pos_ms = auth.position.as_millis() as u64,
+            dur_ms = auth.duration.as_millis() as u64,
+            "resyncing ui playback state from authoritative engine snapshot"
+        );
+        self.player_snapshot.shuffle = auth.shuffle;
+        self.player_snapshot.repeat = auth.repeat;
+        self.player_snapshot.is_alt_source = auth.is_alt_source;
+        self.player_snapshot.alt_label = auth.alt_label;
+        let now = Instant::now();
+        self.motion.set_shuffle(auth.shuffle, now);
+        self.motion.set_repeat(auth.repeat != RepeatMode::Off, now);
+
+        match auth.state {
+            PlayerState::Playing => {
+                self.pending_play_track_id = None;
+                self.consecutive_drm_skips = 0;
+                self.player_snapshot.state = PlayerState::Playing;
+                self.motion.set_playing(true, false, now);
+                self.player_snapshot.position = auth.position;
+                if !auth.duration.is_zero() {
+                    self.player_snapshot.duration = auth.duration;
+                }
+                let track_opt = auth.track.clone();
+                if let Some(ref tr) = track_opt {
+                    self.player_snapshot.track = Some(tr.clone());
+                    self.push_discord_update(tr, true, auth.position, self.player_snapshot.duration);
+                    self.native.update_media(SmtcUpdate {
+                        track_id: tr.id,
+                        title: &tr.title,
+                        artist: &tr.artist,
+                        cover_url: tr.artwork_url.as_deref(),
+                        duration: self.player_snapshot.duration,
+                        position: auth.position,
+                        state: SmtcState::Playing,
+                    });
+                    if self.waveform_track_id != Some(tr.id) {
+                        return self.prepare_active_track_visuals(&UiTrack::from_track_info(tr));
+                    }
+                }
+                Task::none()
+            }
+            PlayerState::DrmBlocked => {
+                if self.player_snapshot.state == PlayerState::DrmBlocked {
+                    return Task::none();
+                }
+                if let Some(track) = auth.track {
+                    if is_stale_track_event(track.id, self.pending_play_track_id, None) {
+                        tracing::info!(
+                            track_id = track.id,
+                            expected = ?self.pending_play_track_id,
+                            "ignoring stale engine DrmBlocked during resync"
+                        );
+                        return Task::none();
+                    }
+                    self.pending_play_track_id = None;
+                    let category = self
+                        .unavailable_tracks
+                        .get(&track.id)
+                        .copied()
+                        .unwrap_or(StreamUnavailableReason::WidevineDrm);
+                    let reason = auth
+                        .message
+                        .unwrap_or_else(|| "Track unavailable for native playback".to_string());
+                    return self.handle_drm_blocked(track, category, reason);
+                }
+                Task::none()
+            }
+            PlayerState::Paused => {
+                self.pending_play_track_id = None;
+                self.player_snapshot.state = PlayerState::Paused;
+                self.motion.set_playing(false, false, now);
+                self.audio_level = 0.0;
+                self.visual_level = 0.0;
+                self.player_snapshot.position = auth.position;
+                if !auth.duration.is_zero() {
+                    self.player_snapshot.duration = auth.duration;
+                }
+                if let Some(tr) = auth.track {
+                    self.player_snapshot.track = Some(tr);
+                }
+                Task::none()
+            }
+            PlayerState::Stopped => {
+                self.pending_play_track_id = None;
+                self.player_snapshot.state = PlayerState::Stopped;
+                self.motion.set_playing(false, false, now);
+                self.audio_level = 0.0;
+                self.visual_level = 0.0;
+                self.player_snapshot.position = Duration::ZERO;
+                Task::none()
+            }
+            PlayerState::Buffering => {
+                if let Some(ref tr) = auth.track
+                    && !is_stale_track_event(tr.id, self.pending_play_track_id, None)
+                {
+                    self.player_snapshot.state = PlayerState::Buffering;
+                    self.player_snapshot.track = Some(tr.clone());
+                    if !auth.duration.is_zero() {
+                        self.player_snapshot.duration = auth.duration;
+                    }
+                    if self.waveform_track_id != Some(tr.id) {
+                        return self.prepare_active_track_visuals(&UiTrack::from_track_info(tr));
+                    }
+                }
+                Task::none()
+            }
+            PlayerState::Error => {
+                self.player_snapshot.state = PlayerState::Error;
+                self.motion.set_playing(false, false, now);
+                self.audio_level = 0.0;
+                self.visual_level = 0.0;
+                Task::none()
+            }
+        }
+    }
+
+    fn handle_drm_blocked(
+        &mut self,
+        track: TrackInfo,
+        category: StreamUnavailableReason,
+        reason: String,
+    ) -> Task<Message> {
+        tracing::info!(
+            track_id = track.id,
+            ?category,
+            reason = %reason,
+            "track unavailable for native playback"
+        );
+        self.unavailable_tracks.insert(track.id, category);
+        self.pending_seek_after_play = None;
+        self.waveform_play_seq = self.waveform_play_seq.wrapping_add(1);
+        self.audio_level = 0.0;
+        self.visual_level = 0.0;
+        self.player_snapshot.track = Some(track.clone());
+        reset_track_progress(
+            &mut self.player_snapshot,
+            &mut self.waveform_track_id,
+            &mut self.waveform_peaks,
+        );
+        self.discord.clear();
+        self.native.clear_media();
+
+        let bot_check = reason.to_ascii_lowercase().contains("bot check");
+        if bot_check {
+            self.ytdlp_bot_check_seen = true;
+        }
+        match decide_drm_skip(
+            self.consecutive_drm_skips,
+            self.queue_tracks.len(),
+            self.queue_current_index,
+            self.player_snapshot.shuffle,
+            self.player_snapshot.repeat,
+        ) {
+            DrmSkipDecision::SkipNext { new_streak } => {
+                let next_idx = self.queue_current_index.map(|i| i + 1);
+                tracing::info!(
+                    from_id = track.id,
+                    ?category,
+                    streak = new_streak,
+                    next_index = ?next_idx,
+                    "auto-skipping unavailable track"
+                );
+                self.consecutive_drm_skips = new_streak;
+                self.player_snapshot.state = PlayerState::Buffering;
+                let notice = if new_streak == 1 {
+                    match category {
+                        StreamUnavailableReason::RegionBlocked => {
+                            format!("Unavailable in your region — skipped {}", track.title)
+                        }
+                        StreamUnavailableReason::GoPlusPreviewOnly => {
+                            format!("Go+ track — skipped {}", track.title)
+                        }
+                        StreamUnavailableReason::WidevineDrm if bot_check => {
+                            format!(
+                                "Widevine DRM — skipped {} (yt-dlp blocked by YouTube bot check)",
+                                track.title
+                            )
+                        }
+                        StreamUnavailableReason::WidevineDrm => {
+                            format!("Widevine DRM — skipped {}", track.title)
+                        }
+                        StreamUnavailableReason::Unavailable => {
+                            format!("Unavailable — skipped {}", track.title)
+                        }
+                    }
+                } else {
+                    match category {
+                        StreamUnavailableReason::RegionBlocked => {
+                            format!("Skipped {new_streak} tracks unavailable in your region")
+                        }
+                        StreamUnavailableReason::GoPlusPreviewOnly => {
+                            format!("Skipped {new_streak} Go+ tracks")
+                        }
+                        StreamUnavailableReason::WidevineDrm if bot_check => {
+                            format!(
+                                "Skipped {new_streak} Widevine DRM tracks (yt-dlp blocked by YouTube bot check)"
+                            )
+                        }
+                        StreamUnavailableReason::WidevineDrm => {
+                            format!("Skipped {new_streak} Widevine DRM tracks")
+                        }
+                        StreamUnavailableReason::Unavailable => {
+                            format!("Skipped {new_streak} unavailable tracks")
+                        }
+                    }
+                };
+                Task::batch([
+                    self.show_toast_ttl(
+                        notice,
+                        None,
+                        true,
+                        false,
+                        Duration::from_millis(DRM_SKIP_TOAST_MS),
+                    ),
+                    self.send_audio(PlayerCommand::Next),
+                ])
+            }
+            DrmSkipDecision::StopBlocked => {
+                self.player_snapshot.state = PlayerState::DrmBlocked;
+                self.motion.set_playing(false, false, Instant::now());
+                let notice = match category {
+                    StreamUnavailableReason::RegionBlocked => {
+                        if self.proxy_enabled {
+                            "Not available in your region — try another proxy region"
+                        } else {
+                            "Not available in your region — enable proxy in Settings"
+                        }
+                    }
+                    StreamUnavailableReason::GoPlusPreviewOnly => "Requires SoundCloud Go+",
+                    StreamUnavailableReason::WidevineDrm => {
+                        if bot_check {
+                            "Protected by Widevine DRM (yt-dlp blocked by YouTube bot check)"
+                        } else {
+                            "Protected by Widevine DRM (not supported in native client)"
+                        }
+                    }
+                    StreamUnavailableReason::Unavailable => "Track stream unavailable",
+                };
+                self.show_toast_ttl(
+                    notice.to_string(),
+                    None,
+                    true,
+                    false,
+                    Duration::from_secs(4),
+                )
+            }
+        }
+    }
+
+    fn handle_audio_event(&mut self, ev: PlayerEvent) -> Task<Message> {
+        let auth_id = self.auth_track_id();
+        match ev {
+            PlayerEvent::Buffering { track } => {
+                if is_stale_track_event(track.id, self.pending_play_track_id, auth_id) {
+                    tracing::info!(
+                        track_id = track.id,
+                        pending = ?self.pending_play_track_id,
+                        auth = ?auth_id,
+                        "ignoring stale PlayerEvent::Buffering"
+                    );
+                    return Task::none();
+                }
+                if self.pending_play_track_id == Some(track.id) {
+                    self.pending_play_track_id = None;
+                }
+                self.player_snapshot.state = PlayerState::Buffering;
+                let changed = self.player_snapshot.track.as_ref().map(|t| t.id) != Some(track.id);
+                let seeded_dur = track.duration.unwrap_or(Duration::ZERO);
+                self.player_snapshot.track = Some(track.clone());
+                if changed {
+                    self.audio_level = 0.0;
+                    self.visual_level = 0.0;
+                    self.player_snapshot.position = Duration::ZERO;
+                    self.player_snapshot.duration = seeded_dur;
+                    // Only bump waveform_play_seq / re-fetch if PlayTracks didn't already initiate
+                    // the fetch for this exact track ID.
+                    if self.waveform_track_id != Some(track.id) {
+                        self.waveform_play_seq = self.waveform_play_seq.wrapping_add(1);
+                        reset_track_progress(
+                            &mut self.player_snapshot,
+                            &mut self.waveform_track_id,
+                            &mut self.waveform_peaks,
+                        );
+                        self.player_snapshot.duration = seeded_dur;
+                        return self.prepare_active_track_visuals(&UiTrack::from_track_info(&track));
+                    }
+                } else if self.player_snapshot.duration.is_zero() && !seeded_dur.is_zero() {
+                    self.player_snapshot.duration = seeded_dur;
+                }
+                Task::none()
+            }
+            PlayerEvent::Playing {
+                track,
+                position,
+                duration,
+                is_alt_source,
+                alt_label,
+            } => {
+                if is_stale_track_event(track.id, self.pending_play_track_id, auth_id) {
+                    tracing::info!(
+                        track_id = track.id,
+                        pending = ?self.pending_play_track_id,
+                        auth = ?auth_id,
+                        "ignoring stale PlayerEvent::Playing"
+                    );
+                    return Task::none();
+                }
+                if self.pending_play_track_id == Some(track.id) {
+                    self.pending_play_track_id = None;
+                }
+                tracing::info!(
+                    track_id = track.id,
+                    pos_ms = position.as_millis() as u64,
+                    dur_ms = duration.as_millis() as u64,
+                    is_alt_source,
+                    "ui received PlayerEvent::Playing"
+                );
+                self.consecutive_drm_skips = 0;
+                self.player_snapshot.state = PlayerState::Playing;
+                self.player_snapshot.is_alt_source = is_alt_source;
+                self.player_snapshot.alt_label = alt_label;
+                self.motion.set_playing(true, false, Instant::now());
+                self.player_snapshot.track = Some(track.clone());
+                self.player_snapshot.position = position;
+                self.player_snapshot.duration = duration;
+                self.push_discord_update(&track, true, position, duration);
+                self.native.update_media(SmtcUpdate {
+                    track_id: track.id,
+                    title: &track.title,
+                    artist: &track.artist,
+                    cover_url: track.artwork_url.as_deref(),
+                    duration,
+                    position,
+                    state: SmtcState::Playing,
+                });
+                let mut tasks = Vec::new();
+                if self.waveform_track_id != Some(track.id) {
+                    tasks.push(self.prepare_active_track_visuals(&UiTrack::from_track_info(&track)));
+                }
+                if let Some((target_id, seek_pos)) = self.pending_seek_after_play.take()
+                    && target_id == track.id
+                {
+                    tasks.push(self.update(Message::SeekRequested(seek_pos)));
+                }
+                Task::batch(tasks)
+            }
+            PlayerEvent::Paused {
+                track,
+                position,
+                duration,
+            } => {
+                if is_stale_track_event(track.id, self.pending_play_track_id, auth_id) {
+                    return Task::none();
+                }
+                self.player_snapshot.state = PlayerState::Paused;
+                self.motion.set_playing(false, false, Instant::now());
+                self.audio_level = 0.0;
+                self.visual_level = 0.0;
+                self.player_snapshot.track = Some(track.clone());
+                self.player_snapshot.position = position;
+                self.player_snapshot.duration = duration;
+                self.discord.clear();
+                self.native.update_media(SmtcUpdate {
+                    track_id: track.id,
+                    title: &track.title,
+                    artist: &track.artist,
+                    cover_url: track.artwork_url.as_deref(),
+                    duration,
+                    position,
+                    state: SmtcState::Paused,
+                });
+                Task::none()
+            }
+            PlayerEvent::Stopped => {
+                if self.pending_play_track_id.is_some() {
+                    return Task::none();
+                }
+                self.player_snapshot.state = PlayerState::Stopped;
+                self.player_snapshot.is_alt_source = false;
+                self.player_snapshot.alt_label = None;
+                self.motion.set_playing(false, false, Instant::now());
+                self.audio_level = 0.0;
+                self.visual_level = 0.0;
+                self.player_snapshot.position = Duration::ZERO;
+                self.discord.clear();
+                self.native.clear_media();
+                Task::none()
+            }
+            PlayerEvent::Ended { .. } => {
+                self.player_snapshot.is_alt_source = false;
+                self.player_snapshot.alt_label = None;
+                self.motion.set_playing(false, false, Instant::now());
+                self.audio_level = 0.0;
+                self.visual_level = 0.0;
+                self.discord.clear();
+                self.native.clear_media();
+                Task::none()
+            }
+            PlayerEvent::PositionTick {
+                position,
+                duration,
+                audio_level,
+            } => {
+                if self.player_snapshot.state != PlayerState::Playing {
+                    // Recover cleanly if a broadcast Lagged event dropped PlayerEvent::Playing.
+                    if let Some(ref engine) = self.audio {
+                        let auth = engine.snapshot();
+                        if auth.state == PlayerState::Playing {
+                            let resync_task = self.resync_from_engine();
+                            self.player_snapshot.position = position;
+                            self.audio_level = if audio_level.is_finite() {
+                                audio_level.clamp(0.0, 1.0)
+                            } else {
+                                0.0
+                            };
+                            if !duration.is_zero() {
+                                self.player_snapshot.duration = duration;
+                            }
+                            return resync_task;
+                        }
+                    }
+                    return Task::none();
+                }
+                self.player_snapshot.position = position;
+                self.audio_level = if audio_level.is_finite() {
+                    audio_level.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                if !duration.is_zero() {
+                    self.player_snapshot.duration = duration;
+                }
+                if let Some(ref track) = self.player_snapshot.track {
+                    self.push_discord_update(track, true, position, self.player_snapshot.duration);
+                    self.native.update_media(SmtcUpdate {
+                        track_id: track.id,
+                        title: &track.title,
+                        artist: &track.artist,
+                        cover_url: track.artwork_url.as_deref(),
+                        duration: self.player_snapshot.duration,
+                        position,
+                        state: SmtcState::Playing,
+                    });
+                }
+                Task::none()
+            }
+            PlayerEvent::DrmBlocked {
+                track,
+                permalink_url: _,
+                category,
+                reason,
+            } => {
+                if is_stale_track_event(track.id, self.pending_play_track_id, auth_id) {
+                    tracing::info!(
+                        track_id = track.id,
+                        pending = ?self.pending_play_track_id,
+                        auth = ?auth_id,
+                        ?category,
+                        "ignoring stale PlayerEvent::DrmBlocked"
+                    );
+                    return Task::none();
+                }
+                if self.pending_play_track_id == Some(track.id) {
+                    self.pending_play_track_id = None;
+                }
+                self.handle_drm_blocked(track, category, reason)
+            }
+            PlayerEvent::Error { track, message } => {
+                if let Some(ref tr) = track
+                    && is_stale_track_event(tr.id, self.pending_play_track_id, auth_id)
+                {
+                    tracing::info!(
+                        track_id = tr.id,
+                        pending = ?self.pending_play_track_id,
+                        auth = ?auth_id,
+                        "ignoring stale PlayerEvent::Error"
+                    );
+                    return Task::none();
+                }
+                if let Some(ref tr) = track
+                    && self.pending_play_track_id == Some(tr.id)
+                {
+                    self.pending_play_track_id = None;
+                }
+                tracing::warn!(
+                    track_id = track.as_ref().map(|t| t.id),
+                    error = %redact_credentials_in_text(&message),
+                    "ui received PlayerEvent::Error"
+                );
+                self.player_snapshot.state = PlayerState::Error;
+                self.player_snapshot.is_alt_source = false;
+                self.player_snapshot.alt_label = None;
+                self.motion.set_playing(false, false, Instant::now());
+                self.audio_level = 0.0;
+                self.visual_level = 0.0;
+                self.discord.clear();
+                self.native.clear_media();
+                self.show_toast(redact_credentials_in_text(&message), None, false, true)
+            }
+            PlayerEvent::QueueChanged {
+                tracks,
+                current_index,
+                shuffle,
+                repeat,
+            } => {
+                self.queue_tracks = tracks.iter().map(UiTrack::from_track_info).collect();
+                self.queue_current_index = current_index;
+                self.player_snapshot.shuffle = shuffle;
+                self.player_snapshot.repeat = repeat;
+                let now = Instant::now();
+                self.motion.set_shuffle(shuffle, now);
+                self.motion.set_repeat(repeat != RepeatMode::Off, now);
+                Task::none()
+            }
+        }
+    }
+
+    fn view(&self) -> Element<'_, Message> {
+        let pal = AppPalette::for_mode(self.theme_mode);
+        let bar = titlebar::view(
+            &self.search_query,
+            !self.history_back.is_empty(),
+            !self.history_forward.is_empty(),
+            self.proxy_enabled,
+            &self.proxy_url,
+            self.discord_enabled,
+            &self.discord_status,
+            self.available_update.as_ref(),
+            self.user.as_ref(),
+            &self.artwork,
+            pal,
+        );
+
+        let nav = sidebar::view(
+            &self.route,
+            self.user.is_some(),
+            self.likes.len(),
+            &self.playlists,
+            &self.motion,
+            pal,
+        );
+        let active_id = self.player_snapshot.track.as_ref().map(|t| t.id);
+        let is_playing = self.player_snapshot.state == PlayerState::Playing;
+        let active_is_alt = self.player_snapshot.is_alt_source;
+
+        let active_author_id = self.lookup_active_author_id(active_id);
+        let stage_width =
+            (self.window_width - 216.0 - if self.queue_open { 296.0 } else { 0.0 }).max(320.0);
+
+        let waveform_energy = if self.player_snapshot.state == PlayerState::Playing && !self.window_hidden {
+            (self.visual_level * 0.65 + self.motion.playhead_spring.value().clamp(0.0, 1.0) * 0.35)
+                .clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let main_content: Element<'_, Message> = match &self.route {
+            NavRoute::Home => home::view(
+                &self.shelves,
+                self.discover_loading,
+                self.discover_error.as_deref(),
+                &self.artwork,
+                active_id,
+                is_playing,
+                &self.motion,
+                pal,
+            ),
+            NavRoute::Feed => library::view_feed(
+                self.user.is_some(),
+                &self.feed_tracks,
+                self.feed_next_href.is_some(),
+                self.feed_loading,
+                self.feed_loading_more,
+                self.feed_error.as_deref(),
+                &self.artwork,
+                &self.liked_ids,
+                &self.unavailable_tracks,
+                active_id,
+                is_playing,
+                active_is_alt,
+                &self.motion,
+                pal,
+            ),
+            NavRoute::Library | NavRoute::Likes | NavRoute::Playlists => library::view_library(
+                self.user.is_some(),
+                self.library_tab,
+                &self.likes,
+                &self.playlists,
+                self.library_loading,
+                self.library_error.as_deref(),
+                &self.artwork,
+                &self.liked_ids,
+                &self.unavailable_tracks,
+                active_id,
+                is_playing,
+                active_is_alt,
+                stage_width,
+                &self.motion,
+                pal,
+            ),
+            NavRoute::Search => search::view(
+                &self.search_query,
+                self.search_tab,
+                &self.search_results,
+                self.search_loading,
+                self.search_error.as_deref(),
+                &self.artwork,
+                &self.liked_ids,
+                &self.unavailable_tracks,
+                active_id,
+                is_playing,
+                active_is_alt,
+                stage_width,
+                &self.motion,
+                pal,
+            ),
+            NavRoute::PlaylistDetail(_) => library::view_playlist_detail(
+                self.active_playlist.as_ref(),
+                &self.active_playlist_tracks,
+                self.playlist_loading,
+                self.playlist_error.as_deref(),
+                &self.artwork,
+                &self.glow_handle,
+                &self.liked_ids,
+                &self.unavailable_tracks,
+                active_id,
+                is_playing,
+                active_is_alt,
+                &self.motion,
+                pal,
+            ),
+            NavRoute::TrackDetail(tid) => {
+                let wf_slice = if self.waveform_track_id == Some(*tid) {
+                    self.waveform_peaks.as_slice()
+                } else if self.track_detail_waveform.0 == Some(*tid) {
+                    self.track_detail_waveform.1.as_slice()
+                } else {
+                    &[]
+                };
+                track_detail::view(
+                    self.active_track_detail.as_ref(),
+                    wf_slice,
+                    waveform_energy,
+                    self.track_detail_loading,
+                    self.track_detail_error.as_deref(),
+                    self.liked_ids.contains(tid),
+                    self.unavailable_tracks.get(tid).copied(),
+                    active_id == Some(*tid),
+                    is_playing,
+                    self.player_snapshot.position,
+                    &self.comment_draft,
+                    self.comment_attach_time,
+                    self.comment_posting,
+                    self.comment_error.as_deref(),
+                    self.user.is_some(),
+                    &self.artwork,
+                    &self.glow_handle,
+                    &self.motion,
+                    pal,
+                )
+            }
+            NavRoute::Profile(uid) => profile::view(
+                self.active_profile.as_ref(),
+                self.profile_tab,
+                self.user.as_ref().is_some_and(|u| u.id == *uid),
+                self.profile_loading,
+                self.profile_error.as_deref(),
+                self.follow_busy,
+                &self.artwork,
+                &self.glow_handle,
+                &self.liked_ids,
+                &self.unavailable_tracks,
+                active_id,
+                is_playing,
+                active_is_alt,
+                stage_width,
+                &self.motion,
+                pal,
+            ),
+        };
+
+        let route_p = self.motion.route_enter.value().clamp(0.0, 1.0);
+        let stage_inner: Element<'_, Message> = if route_p < 0.999 {
+            let offset_top = 10.0 * (1.0 - route_p);
+            let scrim_a = 0.32 * (1.0 - route_p);
+            let shifted = iced::widget::container(main_content)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .padding(iced::Padding {
+                    top: offset_top,
+                    right: 0.0,
+                    bottom: 0.0,
+                    left: 0.0,
+                });
+            let scrim = iced::widget::container(iced::widget::space::horizontal())
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(move |_| iced::widget::container::Style {
+                    background: Some(
+                        iced::Color::from_rgba(pal.canvas.r, pal.canvas.g, pal.canvas.b, scrim_a)
+                            .into(),
+                    ),
+                    ..Default::default()
+                });
+            iced::widget::stack![shifted, scrim].into()
+        } else {
+            main_content
+        };
+
+        let stage = iced::widget::container(stage_inner)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .clip(true)
+            .style(move |_| theme::canvas_bg(pal));
+
+        let mut middle = iced::widget::row![nav, stage].height(Length::Fill);
+        let q_frac = self.motion.queue_slide.value().clamp(0.0, 1.0);
+        if q_frac > 0.001 {
+            let clipped_w = (296.0 * q_frac).round().max(1.0);
+            middle = middle.push(canvas_widgets::clipped_slide(
+                queue_drawer::view(
+                    &self.queue_tracks,
+                    self.queue_current_index,
+                    &self.artwork,
+                    pal,
+                ),
+                296.0,
+                clipped_w,
+            ));
+        }
+
+        let is_liked = active_id.is_some_and(|id| self.liked_ids.contains(&id));
+        let is_drm = self.player_snapshot.state == PlayerState::DrmBlocked
+            || active_id.is_some_and(|id| self.unavailable_tracks.contains_key(&id));
+        let dock = player_dock::view(
+            &self.player_snapshot,
+            &self.waveform_peaks,
+            waveform_energy,
+            &self.artwork,
+            is_liked,
+            is_drm,
+            self.queue_open,
+            active_author_id,
+            self.volume,
+            self.muted,
+            &self.motion,
+            pal,
+        );
+
+        let shell = iced::widget::container(
+            iced::widget::column![bar, middle, dock]
+                .width(Length::Fill)
+                .height(Length::Fill),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(move |_| theme::canvas_bg(pal));
+
+        let mut layers: Vec<Element<'_, Message>> = vec![shell.into()];
+
+        if self.account_menu_open
+            && let Some(ref user) = self.user
+        {
+            layers.push(modals::view_account_menu(user, pal));
+        }
+
+        if let Some(ref toast) = self.toast {
+            let toast_p = self.motion.toast_enter.value().clamp(0.0, 1.0);
+            let toast_overlay =
+                iced::widget::container(modals::view_toast(toast, toast_p, pal))
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .align_x(iced::alignment::Horizontal::Center)
+                    .align_y(iced::alignment::Vertical::Bottom)
+                    .padding(iced::Padding {
+                        top: 0.0,
+                        right: 16.0,
+                        bottom: 82.0 + 14.0 * toast_p,
+                        left: 16.0,
+                    });
+            layers.push(toast_overlay.into());
+        }
+
+        if let Some(ref modal) = self.modal {
+            let target_track_id = match modal {
+                ActiveModal::AddToPlaylist(id) => *id,
+                _ => 0,
+            };
+            layers.push(modals::view_modal(
+                modal,
+                modals::SignInModalView {
+                    user: self.user.as_ref(),
+                    token_input: &self.token_input,
+                    token_revealed: self.token_revealed,
+                    busy: self.auth_busy,
+                    error: self.auth_error.as_deref(),
+                },
+                modals::SettingsModalView {
+                    theme: self.draft_theme,
+                    proxy_enabled: self.draft_proxy_enabled,
+                    proxy_url: &self.draft_proxy_url,
+                    proxy_revealed: self.draft_proxy_revealed,
+                    discord_enabled: self.draft_discord_enabled,
+                    minimize_to_tray: self.draft_minimize_to_tray,
+                    ytdlp_fallback_enabled: self.draft_ytdlp_fallback,
+                    ytdlp_status: &self.ytdlp_status,
+                    ytdlp_downloading: self.ytdlp_downloading,
+                    ytdlp_bot_check_seen: self.ytdlp_bot_check_seen,
+                    audio_device: self.draft_audio_device.as_deref(),
+                    audio_devices: &self.audio_devices,
+                    proxy_testing: self.proxy_testing,
+                    proxy_test_result: self.proxy_test_result.as_ref(),
+                    advanced_open: self.draft_advanced_open,
+                    datadome_input: &self.draft_datadome_input,
+                    datadome_is_set: self
+                        .settings
+                        .read()
+                        .ok()
+                        .is_some_and(|s| s.datadome_cookie.as_deref().is_some_and(|d| !d.is_empty())),
+                    user: self.user.as_ref(),
+                    saving: self.settings_saving,
+                    max_width: (self.window_width - 48.0).clamp(460.0, 620.0),
+                    theme_seg_pos: self.motion.theme_seg_pos.value(),
+                    proxy_seg_pos: self.motion.proxy_seg_pos.value(),
+                    error: self.settings_error.as_deref(),
+                },
+                modals::AddToPlaylistModalView {
+                    track_id: target_track_id,
+                    playlists: &self.playlists,
+                    filter: &self.add_playlist_filter,
+                    creating: self.new_playlist_open,
+                    new_title: &self.new_playlist_title,
+                    new_public: self.new_playlist_public,
+                    busy: self.add_playlist_busy,
+                    error: self.add_playlist_error.as_deref(),
+                },
+                modals::EditProfileModalView {
+                    username: &self.draft_profile_username,
+                    city: &self.draft_profile_city,
+                    country: &self.draft_profile_country,
+                    description: &self.draft_profile_bio,
+                    current_avatar_url: self
+                        .active_profile
+                        .as_ref()
+                        .and_then(|p| p.avatar_url.as_deref()),
+                    current_banner_url: self
+                        .active_profile
+                        .as_ref()
+                        .and_then(|p| p.banner_url.as_deref()),
+                    avatar_preview: self.draft_profile_avatar.as_ref().map(|p| &p.preview),
+                    banner_preview: self.draft_profile_banner.as_ref().map(|p| &p.preview),
+                    saving: self.edit_profile_saving,
+                    error: self.edit_profile_error.as_deref(),
+                },
+                &self.artwork,
+                self.motion.modal_enter.value(),
+                pal,
+            ));
+        }
+
+        iced::widget::Stack::with_children(layers)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    }
+
+    fn lookup_active_author_id(&self, active_id: Option<u64>) -> Option<u64> {
+        let tid = active_id?;
+        if let Some(ref d) = self.active_track_detail
+            && d.track.id == tid
+        {
+            return d.track.author_id;
+        }
+        self.queue_tracks
+            .iter()
+            .find(|t| t.id == tid)
+            .and_then(|t| t.author_id)
+            .or_else(|| self.likes.iter().find(|t| t.id == tid).and_then(|t| t.author_id))
+            .or_else(|| {
+                self.feed_tracks
+                    .iter()
+                    .find(|t| t.id == tid)
+                    .and_then(|t| t.author_id)
+            })
+    }
+
+    fn current_token(&self) -> Option<String> {
+        self.settings.read().ok().and_then(|s| s.oauth_token.clone())
+    }
+
+    fn send_audio(&self, cmd: PlayerCommand) -> Task<Message> {
+        let Some(ref engine) = self.audio else {
+            return Task::none();
+        };
+        let eng = engine.clone();
+        Task::perform(
+            async move {
+                let _ = eng.send(cmd).await;
+            },
+            |()| Message::Noop,
+        )
+    }
+
+    fn push_discord_update(
+        &self,
+        track: &TrackInfo,
+        is_playing: bool,
+        position: Duration,
+        duration: Duration,
+    ) {
+        if !self.discord_enabled {
+            return;
+        }
+        self.discord.update(TrackPayload {
+            title: track.title.clone(),
+            artist: track.artist.clone(),
+            cover_url: track.artwork_url.clone(),
+            track_url: track.permalink_url.clone(),
+            is_playing,
+            elapsed_sec: position.as_secs(),
+            duration_sec: duration.as_secs(),
+        });
+    }
+
+    fn set_ambient_color(&mut self, rgb: [f32; 3]) {
+        let delta = (self.ambient_color[0] - rgb[0]).abs()
+            + (self.ambient_color[1] - rgb[1]).abs()
+            + (self.ambient_color[2] - rgb[2]).abs();
+        if delta > 0.01 {
+            self.ambient_color = rgb;
+            self.rebuild_glow_texture();
+        }
+    }
+
+    fn rebuild_glow_texture(&mut self) {
+        let peak = AppPalette::for_mode(self.theme_mode).glow_alpha;
+        self.glow_handle = canvas_widgets::build_ambient_glow_texture(self.ambient_color, peak);
+    }
+
+    fn prepare_active_track_visuals(&mut self, track: &UiTrack) -> Task<Message> {
+        let mut tasks = Vec::new();
+        if let Some(ref art_url) = track.artwork_url {
+            if let Some(accent) = self.artwork.peek_accent(art_url) {
+                self.set_ambient_color(accent);
+            } else {
+                tasks.push(self.queue_artwork_fetches_dim(vec![art_url.clone()], DIM_HERO));
+            }
+        }
+        if self.waveform_track_id != Some(track.id) {
+            self.waveform_play_seq = self.waveform_play_seq.wrapping_add(1);
+            let play_seq = self.waveform_play_seq;
+            self.waveform_track_id = Some(track.id);
+            self.waveform_peaks.clear();
+            if let Some(wf_url) = track.waveform_url.clone() {
+                let cache = Arc::clone(&self.media_cache);
+                let client = self.sc_client.clone();
+                let tid = track.id;
+                tasks.push(Task::perform(
+                    async move {
+                        match cache.get_or_fetch_waveform(&client, &wf_url).await {
+                            Ok(peaks) => peaks,
+                            Err(err) => {
+                                tracing::warn!(
+                                    track_id = tid,
+                                    error = %redact_credentials_in_text(&err.to_string()),
+                                    "waveform fetch failed"
+                                );
+                                Vec::new()
+                            }
+                        }
+                    },
+                    move |peaks| Message::WaveformLoaded {
+                        play_seq,
+                        track_id: tid,
+                        peaks,
+                    },
+                ));
+            }
+        }
+        Task::batch(tasks)
+    }
+
+    fn queue_artwork_fetches(&mut self, urls: Vec<String>) -> Task<Message> {
+        self.queue_artwork_fetches_dim(urls, DIM_CARD)
+    }
+
+    fn queue_artwork_fetches_dim(&mut self, urls: Vec<String>, max_dim: u32) -> Task<Message> {
+        let mut tasks = Vec::new();
+        for url in urls.into_iter().take(MAX_ARTWORK_BATCH) {
+            if !self.artwork.claim_fetch_dim(&url, max_dim) {
+                continue;
+            }
+            let cache = Arc::clone(&self.media_cache);
+            let client = self.sc_client.clone();
+            let u_clone = url.clone();
+            tasks.push(Task::perform(
+                fetch_and_decode_artwork(cache, client, url, max_dim),
+                move |artwork| Message::ArtworkLoaded {
+                    url: u_clone,
+                    artwork,
+                },
+            ));
+        }
+        Task::batch(tasks)
+    }
+
+    fn open_settings_modal(&mut self, open_advanced: bool) -> Task<Message> {
+        self.account_menu_open = false;
+        if let Ok(s) = self.settings.read() {
+            self.draft_theme = s.theme;
+            self.draft_proxy_enabled = s.proxy_enabled;
+            self.draft_proxy_url = s.proxy_url.clone();
+            self.draft_discord_enabled = s.discord_rpc_enabled;
+            self.draft_minimize_to_tray = s.minimize_to_tray;
+            self.draft_ytdlp_fallback = s.ytdlp_fallback_enabled;
+            self.draft_audio_device = s.audio_device.clone();
+        }
+        self.motion
+            .theme_seg_pos
+            .snap(if self.draft_theme == ThemeMode::Amoled {
+                1.0
+            } else {
+                0.0
+            });
+        self.motion
+            .proxy_seg_pos
+            .snap(proxy_scheme_index(&self.draft_proxy_url));
+        self.draft_proxy_revealed = false;
+        self.draft_advanced_open = open_advanced;
+        self.draft_datadome_input.clear();
+        self.draft_datadome_dirty = false;
+        self.audio_devices = list_output_devices();
+        self.settings_error = None;
+        self.proxy_test_result = None;
+        self.modal = Some(ActiveModal::Settings);
+        self.motion.start_modal_enter(Instant::now());
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(probe_ytdlp)
+                    .await
+                    .unwrap_or(YtdlpStatus {
+                        available: false,
+                        path: None,
+                        version: None,
+                        source: None,
+                    })
+            },
+            Message::YtdlpProbed,
+        )
+    }
+
+    fn show_datadome_toast(&mut self, message: &str) -> Task<Message> {
+        self.show_toast_inner(
+            message.to_string(),
+            None,
+            false,
+            true,
+            true,
+            Duration::from_secs(TOAST_TTL_SECS.max(8)),
+        )
+    }
+
+    fn show_toast(
+        &mut self,
+        message: String,
+        action_url: Option<String>,
+        is_drm: bool,
+        is_error: bool,
+    ) -> Task<Message> {
+        self.show_toast_inner(
+            message,
+            action_url,
+            is_drm,
+            is_error,
+            false,
+            Duration::from_secs(TOAST_TTL_SECS),
+        )
+    }
+
+    fn show_toast_ttl(
+        &mut self,
+        message: String,
+        action_url: Option<String>,
+        is_drm: bool,
+        is_error: bool,
+        ttl: Duration,
+    ) -> Task<Message> {
+        self.show_toast_inner(message, action_url, is_drm, is_error, false, ttl)
+    }
+
+    fn show_toast_inner(
+        &mut self,
+        message: String,
+        action_url: Option<String>,
+        is_drm: bool,
+        is_error: bool,
+        open_settings_advanced: bool,
+        ttl: Duration,
+    ) -> Task<Message> {
+        self.toast_seq = self.toast_seq.wrapping_add(1);
+        let seq = self.toast_seq;
+        self.toast = Some(ToastNotice {
+            message,
+            action_url,
+            is_drm,
+            is_error,
+            open_settings_advanced,
+        });
+        self.motion.start_toast_enter(Instant::now());
+        Task::perform(
+            async move {
+                tokio::time::sleep(ttl).await;
+                seq
+            },
+            Message::ToastTimerFired,
+        )
+    }
+
+    fn fetch_discover_task(&mut self) -> Task<Message> {
+        self.discover_loading = true;
+        self.discover_error = None;
+        let client = self.sc_client.clone();
+        let token = self.current_token();
+        let auth_epoch = self.auth_epoch;
+        Task::perform(
+            async move {
+                client
+                    .get_discover(token.as_deref())
+                    .await
+                    .map(|json| parse_discover_shelves(&json))
+                    .map_err(|e| redact_credentials_in_text(&e.to_string()))
+            },
+            move |result| Message::DiscoverLoaded { auth_epoch, result },
+        )
+    }
+
+    fn fetch_feed_page_task(&mut self, next_href: Option<String>, append: bool) -> Task<Message> {
+        let Some(token) = self.current_token() else {
+            return Task::none();
+        };
+        self.feed_seq = self.feed_seq.wrapping_add(1);
+        let seq = self.feed_seq;
+        if append {
+            self.feed_loading_more = true;
+        } else {
+            self.feed_loading = true;
+            self.feed_error = None;
+        }
+        let client = self.sc_client.clone();
+        let auth_epoch = self.auth_epoch;
+        Task::perform(
+            async move {
+                client
+                    .get_stream_page(&token, next_href.as_deref())
+                    .await
+                    .map(|json| parse_stream_page(&json))
+                    .map_err(|e| redact_credentials_in_text(&e.to_string()))
+            },
+            move |result| Message::FeedPageLoaded {
+                auth_epoch,
+                seq,
+                append,
+                result,
+            },
+        )
+    }
+
+    fn fetch_library_task(&mut self) -> Task<Message> {
+        let Some(profile) = self.user.clone() else {
+            return Task::none();
+        };
+        let token = self.current_token();
+        self.library_loading = true;
+        self.library_error = None;
+        let client = self.sc_client.clone();
+        let auth_epoch = self.auth_epoch;
+        Task::perform(
+            async move {
+                let json = client
+                    .get_library(profile.id, token.as_deref())
+                    .await
+                    .map_err(|e| redact_credentials_in_text(&e.to_string()))?;
+                let likes = json
+                    .get("likes")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| arr.iter().filter_map(parse_track).collect())
+                    .unwrap_or_default();
+                let playlists = json
+                    .get("playlists")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| arr.iter().filter_map(parse_playlist).collect())
+                    .unwrap_or_default();
+                Ok((likes, playlists))
+            },
+            move |result| Message::LibraryLoaded { auth_epoch, result },
+        )
+    }
+
+    fn fetch_playlist_task(&mut self, id_or_urn: String) -> Task<Message> {
+        self.playlist_seq = self.playlist_seq.wrapping_add(1);
+        let seq = self.playlist_seq;
+        self.active_playlist = None;
+        self.active_playlist_tracks.clear();
+        self.playlist_loading = true;
+        self.playlist_error = None;
+        let client = self.sc_client.clone();
+        let token = self.current_token();
+        let req_id = id_or_urn.clone();
+        Task::perform(
+            async move {
+                let json = client
+                    .get_playlist(&req_id, token.as_deref())
+                    .await
+                    .map_err(|e| redact_credentials_in_text(&e.to_string()))?;
+                let pl = parse_playlist(&json)
+                    .ok_or_else(|| "playlist metadata missing id".to_string())?;
+                let tracks = json
+                    .get("tracks")
+                    .and_then(|t| t.as_array())
+                    .map(|arr| arr.iter().filter_map(parse_track).collect())
+                    .unwrap_or_default();
+                Ok((pl, tracks))
+            },
+            move |result| Message::PlaylistLoaded {
+                seq,
+                id_or_urn,
+                result,
+            },
+        )
+    }
+
+    fn fetch_track_detail_task(&mut self, track_id: u64) -> Task<Message> {
+        self.track_detail_seq = self.track_detail_seq.wrapping_add(1);
+        let seq = self.track_detail_seq;
+        self.active_track_detail = None;
+        self.track_detail_waveform = (None, Vec::new());
+        self.track_detail_loading = true;
+        self.track_detail_error = None;
+        self.comment_draft.clear();
+        self.comment_error = None;
+        let client = self.sc_client.clone();
+        let token = self.current_token();
+        Task::perform(
+            async move {
+                let (track_res, comments_res) = tokio::join!(
+                    client.get_track(track_id, token.as_deref()),
+                    client.get_track_comments(track_id as i64, token.as_deref()),
+                );
+                let track_json = track_res.map_err(|e| redact_credentials_in_text(&e.to_string()))?;
+                let comments_json = comments_res.ok();
+                parse_track_detail(&track_json, comments_json.as_ref())
+                    .ok_or_else(|| "track detail response missing id".to_string())
+            },
+            move |result| Message::TrackDetailLoaded { seq, result },
+        )
+    }
+
+    fn fetch_profile_task(&mut self, user_id: u64) -> Task<Message> {
+        self.profile_seq = self.profile_seq.wrapping_add(1);
+        let seq = self.profile_seq;
+        self.active_profile = None;
+        self.profile_tab = ProfileTab::Tracks;
+        self.profile_loading = true;
+        self.profile_error = None;
+        let client = self.sc_client.clone();
+        let token = self.current_token();
+        Task::perform(
+            async move {
+                let json = client
+                    .get_user_profile(user_id as i64, token.as_deref())
+                    .await
+                    .map_err(|e| redact_credentials_in_text(&e.to_string()))?;
+                parse_user_profile_detail(&json)
+                    .ok_or_else(|| "user profile response missing id".to_string())
+            },
+            move |result| Message::ProfileLoaded { seq, result },
+        )
+    }
+
+    fn run_search_task(&mut self, seq: u64) -> Task<Message> {
+        self.search_loading = true;
+        self.search_error = None;
+        let query = self.search_query.trim().to_string();
+        let client = self.sc_client.clone();
+        let token = self.current_token();
+        Task::perform(
+            async move {
+                client
+                    .search(&query, None, token.as_deref())
+                    .await
+                    .map(|json| parse_search_results(&json))
+                    .map_err(|e| redact_credentials_in_text(&e.to_string()))
+            },
+            move |result| Message::SearchLoaded { seq, result },
+        )
+    }
+}
+
+fn push_history(back: &mut Vec<NavRoute>, forward: &mut Vec<NavRoute>, current: NavRoute) {
+    if back.last() != Some(&current) {
+        if back.len() >= MAX_HISTORY_LEN {
+            back.remove(0);
+        }
+        back.push(current);
+    }
+    forward.clear();
+}
+
+fn pop_history(
+    from: &mut Vec<NavRoute>,
+    to: &mut Vec<NavRoute>,
+    current: &NavRoute,
+) -> Option<NavRoute> {
+    let target = from.pop()?;
+    if to.len() >= MAX_HISTORY_LEN {
+        to.remove(0);
+    }
+    to.push(current.clone());
+    Some(target)
+}
+
+fn pick_profile_image_task(kind: &'static str) -> Task<Message> {
+    Task::perform(
+        async move {
+            let file = rfd::AsyncFileDialog::new()
+                .set_title(if kind == "avatar" {
+                    "Choose Avatar Image"
+                } else {
+                    "Choose Banner Image"
+                })
+                .add_filter("Images", &["png", "jpg", "jpeg", "webp", "gif"])
+                .pick_file()
+                .await;
+            let Some(handle) = file else {
+                return Ok(None);
+            };
+            let path = handle.path().to_path_buf();
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("jpg")
+                .to_string();
+            // Reject oversized files before reading them into RAM.
+            let file_len = tokio::task::spawn_blocking(move || {
+                std::fs::metadata(&path)
+                    .map(|m| m.len())
+                    .map_err(|e| format!("Could not inspect image file: {e}"))
+            })
+            .await
+            .map_err(|e| format!("File inspection worker failed: {e}"))??;
+            if file_len > MAX_PROFILE_IMAGE_BYTES as u64 {
+                return Err("Image exceeds the 5 MB upload limit.".to_string());
+            }
+            let bytes = handle.read().await;
+            if bytes.len() > MAX_PROFILE_IMAGE_BYTES {
+                return Err("Image exceeds the 5 MB upload limit.".to_string());
+            }
+            let data_url = encode_image_data_url(&bytes, &ext)?;
+            let preview = tokio::task::spawn_blocking(move || {
+                let img = image::load_from_memory(&bytes)
+                    .map_err(|e| format!("Invalid image file: {e}"))?;
+                let thumb = img.thumbnail(320, 320);
+                let rgba = thumb.to_rgba8();
+                let (w, h) = rgba.dimensions();
+                Ok::<ImageHandle, String>(ImageHandle::from_rgba(w, h, rgba.into_raw()))
+            })
+            .await
+            .map_err(|e| format!("Image decode worker failed: {e}"))??;
+
+            Ok(Some(PickedImage { data_url, preview }))
+        },
+        move |result| Message::ProfileImagePicked { kind, result },
+    )
+}
+
+fn is_allowed_external_url(raw: &str) -> bool {
+    if is_allowed_release_url(raw) {
+        return true;
+    }
+    let Ok(parsed) = url::Url::parse(raw.trim()) else {
+        return false;
+    };
+    if parsed.scheme() != "https" {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let lower = host.to_ascii_lowercase();
+    lower == "soundcloud.com" || lower.ends_with(".soundcloud.com")
+}
+
+fn load_window_icon() -> Option<window::Icon> {
+    let img = image::load_from_memory(APP_ICON_PNG).ok()?;
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    window::icon::from_rgba(rgba.into_raw(), w, h).ok()
+}
+
+/// Launches the native `iced` desktop window.
+///
+/// # Errors
+///
+/// Returns an [`iced::Error`] if window creation or GPU renderer initialization fails.
+pub fn run() -> iced::Result {
+    let settings_path = default_settings_path();
+    let mut startup_toast: Option<ToastNotice> = None;
+
+    let loaded_settings = match settings_path.as_deref() {
+        Some(path) => match AppSettings::load_from_path(path) {
+            Ok(s) => s,
+            Err(e) => {
+                startup_toast = Some(ToastNotice {
+                    message: format!(
+                        "Could not read settings.json: {}",
+                        redact_credentials_in_text(&e.to_string())
+                    ),
+                    action_url: None,
+                    is_drm: false,
+                    is_error: true,
+                    open_settings_advanced: false,
+                });
+                AppSettings::default()
+            }
+        },
+        None => AppSettings::default(),
+    };
+
+    let settings_arc = Arc::new(RwLock::new(loaded_settings));
+    let mut startup_proxy_fallback = false;
+    let sc_client = match SoundCloudClient::new(Arc::clone(&settings_arc), settings_path.clone()) {
+        Ok(c) => c,
+        Err(e) => {
+            startup_proxy_fallback = true;
+            startup_toast = Some(ToastNotice {
+                message: format!(
+                    "Proxy config invalid; using direct connection: {}",
+                    redact_credentials_in_text(&e.to_string())
+                ),
+                action_url: None,
+                is_drm: false,
+                is_error: true,
+                open_settings_advanced: false,
+            });
+            let direct_settings = Arc::new(RwLock::new(AppSettings {
+                proxy_enabled: false,
+                ..Default::default()
+            }));
+            match SoundCloudClient::new(direct_settings, settings_path.clone()) {
+                Ok(c) => c,
+                Err(init_err) => {
+                    tracing::error!(error = %init_err, "failed to initialize http client");
+                    return Ok(());
+                }
+            }
+        }
+    };
+
+    let boot_ctx = BootContext {
+        settings: settings_arc,
+        settings_path,
+        sc_client,
+        startup_toast,
+        startup_proxy_fallback,
+    };
+
+    iced::application(
+        move || {
+            ScApp::boot(BootContext {
+                settings: Arc::clone(&boot_ctx.settings),
+                settings_path: boot_ctx.settings_path.clone(),
+                sc_client: boot_ctx.sc_client.clone(),
+                startup_toast: boot_ctx.startup_toast.clone(),
+                startup_proxy_fallback: boot_ctx.startup_proxy_fallback,
+            })
+        },
+        ScApp::update,
+        ScApp::view,
+    )
+    .title(ScApp::title)
+    .theme(ScApp::theme)
+    .subscription(ScApp::subscription)
+    .antialiasing(true)
+    .exit_on_close_request(false)
+    .default_font(FONT_UI)
+    .font(theme::UNBOUNDED_REGULAR_BYTES)
+    .font(theme::UNBOUNDED_MEDIUM_BYTES)
+    .font(theme::UNBOUNDED_SEMIBOLD_BYTES)
+    .font(theme::UNBOUNDED_BOLD_BYTES)
+    .font(theme::JB_MONO_REGULAR_BYTES)
+    .font(theme::JB_MONO_MEDIUM_BYTES)
+    .window(window::Settings {
+        size: Size::new(1280.0, 800.0),
+        min_size: Some(Size::new(860.0, 540.0)),
+        position: window::Position::Centered,
+        decorations: false,
+        icon: load_window_icon(),
+        ..Default::default()
+    })
+    .run()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nav_history_push_back_forward_clears_forward_on_branch() {
+        let mut back = Vec::new();
+        let mut forward = Vec::new();
+        let cur = NavRoute::Home;
+        push_history(&mut back, &mut forward, cur);
+        let cur = NavRoute::Library;
+        push_history(&mut back, &mut forward, cur);
+        let cur = NavRoute::TrackDetail(42);
+
+        let prev = pop_history(&mut back, &mut forward, &cur);
+        assert_eq!(prev, Some(NavRoute::Library));
+        assert_eq!(forward, vec![NavRoute::TrackDetail(42)]);
+
+        let next = pop_history(&mut forward, &mut back, &NavRoute::Library);
+        assert_eq!(next, Some(NavRoute::TrackDetail(42)));
+        assert!(forward.is_empty());
+
+        let prev2 = pop_history(&mut back, &mut forward, &NavRoute::TrackDetail(42));
+        assert_eq!(prev2, Some(NavRoute::Library));
+        push_history(&mut back, &mut forward, NavRoute::Library);
+        assert!(forward.is_empty());
+    }
+
+    #[test]
+    fn external_url_allowlist_accepts_only_https_soundcloud() {
+        assert!(is_allowed_external_url("https://soundcloud.com/artist/track"));
+        assert!(is_allowed_external_url("https://m.soundcloud.com/x"));
+        assert!(!is_allowed_external_url("http://soundcloud.com/x"));
+        assert!(!is_allowed_external_url("https://soundcloud.com.evil.example/x"));
+        assert!(!is_allowed_external_url("javascript:alert(1)"));
+    }
+
+    #[test]
+    fn drm_auto_skip_stops_at_max_and_respects_queue_bounds() {
+        // Single track never skips.
+        assert_eq!(
+            decide_drm_skip(0, 1, Some(0), false, RepeatMode::Off),
+            DrmSkipDecision::StopBlocked
+        );
+        assert_eq!(
+            decide_drm_skip(0, 1, Some(0), true, RepeatMode::All),
+            DrmSkipDecision::StopBlocked
+        );
+
+        // Multi-track queue skips until streak hits MAX_DRM_AUTO_SKIPS (5).
+        for streak in 0..MAX_DRM_AUTO_SKIPS {
+            assert_eq!(
+                decide_drm_skip(streak, 10, Some(0), false, RepeatMode::Off),
+                DrmSkipDecision::SkipNext {
+                    new_streak: streak + 1
+                }
+            );
+        }
+        assert_eq!(
+            decide_drm_skip(MAX_DRM_AUTO_SKIPS, 10, Some(0), false, RepeatMode::Off),
+            DrmSkipDecision::StopBlocked
+        );
+
+        // Even with Repeat::All, streak hard-caps at MAX_DRM_AUTO_SKIPS to prevent infinite loops.
+        assert_eq!(
+            decide_drm_skip(MAX_DRM_AUTO_SKIPS, 3, Some(2), false, RepeatMode::All),
+            DrmSkipDecision::StopBlocked
+        );
+
+        // At last track with Repeat::Off and no shuffle, stops cleanly.
+        assert_eq!(
+            decide_drm_skip(0, 4, Some(3), false, RepeatMode::Off),
+            DrmSkipDecision::StopBlocked
+        );
+        // At last track with Repeat::All, wraps up to the skip cap.
+        assert_eq!(
+            decide_drm_skip(0, 4, Some(3), false, RepeatMode::All),
+            DrmSkipDecision::SkipNext { new_streak: 1 }
+        );
+    }
+
+    #[test]
+    fn drm_blocked_resets_position_duration_and_waveform() {
+        let mut snap = PlayerSnapshot {
+            position: Duration::from_secs(4),
+            duration: Duration::from_secs(149),
+            ..Default::default()
+        };
+        let mut wf_id = Some(42_u64);
+        let mut wf_peaks = vec![0.2, 0.7, 0.9];
+
+        reset_track_progress(&mut snap, &mut wf_id, &mut wf_peaks);
+        assert_eq!(snap.position, Duration::ZERO);
+        assert_eq!(snap.duration, Duration::ZERO);
+        assert_eq!(wf_id, None);
+        assert!(wf_peaks.is_empty());
+    }
+
+    #[test]
+    fn responsive_grid_columns_and_54_playlists_chunks_across_widths() {
+        use crate::views::common::{grid_columns, GRID_GAP, PLAYLIST_CARD_WIDTH};
+
+        let stage_860 = 860.0 - 216.0 - 64.0;
+        let stage_1280 = 1280.0 - 216.0 - 64.0;
+        let stage_1920 = 1920.0 - 216.0 - 64.0;
+
+        let c860 = grid_columns(stage_860, PLAYLIST_CARD_WIDTH, GRID_GAP);
+        let c1280 = grid_columns(stage_1280, PLAYLIST_CARD_WIDTH, GRID_GAP);
+        let c1920 = grid_columns(stage_1920, PLAYLIST_CARD_WIDTH, GRID_GAP);
+
+        assert_eq!(c860, 3);
+        assert_eq!(c1280, 5);
+        assert_eq!(c1920, 9);
+
+        // Edge cases: narrow/zero/NaN never return 0 columns.
+        assert_eq!(grid_columns(0.0, PLAYLIST_CARD_WIDTH, GRID_GAP), 1);
+        assert_eq!(grid_columns(f32::NAN, PLAYLIST_CARD_WIDTH, GRID_GAP), 1);
+        assert_eq!(grid_columns(100.0, PLAYLIST_CARD_WIDTH, GRID_GAP), 1);
+
+        // All 54 playlists are preserved across rows with non-empty artwork keys.
+        let playlists: Vec<UiPlaylist> = (0..54)
+            .map(|i| UiPlaylist {
+                id_or_urn: format!("{}", 1000 + i),
+                numeric_id: Some(1000 + i as i64),
+                title: format!("Playlist {i}"),
+                owner: "Tester".to_string(),
+                owner_id: Some(1),
+                track_count: 10,
+                track_ids: vec![i as u64],
+                artwork_url: Some(format!("https://i1.sndcdn.com/artworks-{i}-t500x500.jpg")),
+            })
+            .collect();
+        for cols in [c860, c1280, c1920] {
+            let total: usize = playlists.chunks(cols).map(|ch| ch.len()).sum();
+            assert_eq!(total, 54);
+        }
+        assert_eq!(playlists.chunks(c1280).count(), 11);
+        assert!(playlists.iter().all(|p| p.artwork_url.is_some()));
+    }
+
+    #[test]
+    fn stale_drm_blocked_does_not_wipe_or_skip_new_track_and_cached_drm_skips() {
+        let drm_a = 2295160046_u64;
+        let drm_b = 2418017616_u64;
+        let playable_c = 75687983_u64;
+
+        // Click DRM track A -> pending = Some(A): A's event is accepted, any prior track is stale.
+        assert!(!is_stale_track_event(drm_a, Some(drm_a), Some(playable_c)));
+        assert!(is_stale_track_event(playable_c, Some(drm_a), Some(playable_c)));
+
+        // Auto-skip to cached DRM track B -> pending cleared, engine auth = Some(B).
+        assert!(!is_stale_track_event(drm_b, None, Some(drm_b)));
+        assert!(is_stale_track_event(drm_a, None, Some(drm_b)));
+        assert_eq!(
+            decide_drm_skip(1, 3, Some(1), false, RepeatMode::Off),
+            DrmSkipDecision::SkipNext { new_streak: 2 }
+        );
+
+        // User rapidly clicks playable track C while stale DrmBlocked(B) arrives:
+        // pending_play_track_id = Some(C) protects C's duration/waveform and blocks extra Next.
+        assert!(is_stale_track_event(drm_b, Some(playable_c), Some(drm_b)));
+        assert!(!is_stale_track_event(playable_c, Some(playable_c), Some(drm_b)));
+
+        // Once engine advances to C (pending cleared), stale DrmBlocked(B) is still rejected.
+        assert!(is_stale_track_event(drm_b, None, Some(playable_c)));
+        assert!(!is_stale_track_event(playable_c, None, Some(playable_c)));
+
+        // Re-triggering cached DRM track B directly still passes the guard and auto-skips.
+        assert!(!is_stale_track_event(drm_b, Some(drm_b), Some(playable_c)));
+        assert_eq!(
+            decide_drm_skip(0, 3, Some(1), false, RepeatMode::Off),
+            DrmSkipDecision::SkipNext { new_streak: 1 }
+        );
+    }
+}

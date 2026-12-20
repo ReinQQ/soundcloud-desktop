@@ -4,10 +4,10 @@
 *.pub
 
 # Build artifacts
-node_modules/
-dist/
+/target/
 release-dist/
-src-tauri/target/
+*.exe
+yt-dlp.exe
 
 # OS and Editor files
 .DS_Store
@@ -16,5 +16,5 @@ Thumbs.db
 .vscode/
 .idea/
 
+# Local knowledge graph
 graphify-out/
-src-tauri/tests/

@@ -1,0 +1,50 @@
+[package]
+name = "sc-ui"
+description = "Native pure-Rust SoundCloud desktop GUI built with iced (wgpu renderer)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+include = [
+    "Cargo.toml",
+    "build.rs",
+    "src/**",
+    "assets/**",
+]
+
+[[bin]]
+name = "soundcloud-desktop"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[features]
+default = ["renderer-wgpu"]
+renderer-wgpu = ["iced/wgpu"]
+renderer-tiny-skia = ["iced/tiny-skia"]
+
+[dependencies]
+base64.workspace = true
+iced = { workspace = true, features = ["crisp", "advanced-shaping", "tokio", "canvas", "image-without-codecs", "svg", "advanced"] }
+image = { workspace = true, features = ["jpeg", "png", "webp"] }
+lru.workspace = true
+open.workspace = true
+rfd.workspace = true
+sc-audio = { path = "../sc-audio" }
+sc-core = { path = "../sc-core" }
+serde_json.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
+tracing.workspace = true
+tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"] }
+url.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+souvlaki.workspace = true
+tray-icon.workspace = true
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_UI_Controls", "Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(windows)'.build-dependencies]
+winres = "0.1"

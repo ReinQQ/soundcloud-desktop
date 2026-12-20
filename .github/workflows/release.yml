@@ -17,45 +17,78 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 20
-          cache: 'npm'
-
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
       - name: Rust cache
         uses: swatinem/rust-cache@v2
+
+      - name: Check, lint, and test workspace
+        shell: pwsh
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
+
+      - name: Build native Windows x64 release
+        run: cargo build --release -p sc-ui --locked
+
+      - name: Fetch and verify official yt-dlp.exe
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path release-dist | Out-Null
+          $base = "https://github.com/yt-dlp/yt-dlp/releases/latest/download"
+          $sumsPath = "release-dist/yt-dlp-SHA2-256SUMS"
+          $ytPath = "release-dist/yt-dlp.exe"
+          Invoke-WebRequest -Uri "$base/SHA2-256SUMS" -OutFile $sumsPath -UseBasicParsing
+          Invoke-WebRequest -Uri "$base/yt-dlp.exe" -OutFile $ytPath -UseBasicParsing
+          $line = Get-Content $sumsPath | Where-Object { $_ -match '^[0-9a-fA-F]{64}\s+\*?yt-dlp\.exe$' } | Select-Object -First 1
+          if (-not $line) { throw "SHA2-256SUMS missing yt-dlp.exe entry" }
+          $expected = ($line -split '\s+')[0].ToLower()
+          $actual = (Get-FileHash -Path $ytPath -Algorithm SHA256).Hash.ToLower()
+          if ($actual -ne $expected) { throw "yt-dlp.exe SHA-256 mismatch: expected $expected got $actual" }
+          Remove-Item $sumsPath -Force
+          Write-Output "Verified yt-dlp.exe SHA-256: $actual"
+
+      - name: Package portable archive and checksums
+        shell: pwsh
+        run: |
+          $ver = "${{ github.ref_name }}"
+          if (-not $ver -or $ver -eq "main") { $ver = "v0.3.0" }
+          New-Item -ItemType Directory -Force -Path release-dist | Out-Null
+          $exe = "target/release/soundcloud-desktop.exe"
+          Copy-Item $exe "release-dist/soundcloud-desktop.exe"
+          $zip = "release-dist/soundcloud-desktop-$ver-windows-x64.zip"
+          Compress-Archive -Path $exe, "release-dist/yt-dlp.exe", "README.md", "LICENSE" -DestinationPath $zip -Force
+          $hashes = Get-FileHash -Path "release-dist/soundcloud-desktop.exe", "release-dist/yt-dlp.exe", $zip -Algorithm SHA256 |
+            ForEach-Object { "$($_.Hash.ToLower())  $([System.IO.Path]::GetFileName($_.Path))" }
+          Set-Content -Path "release-dist/SHA256SUMS.txt" -Value $hashes -Encoding UTF8
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
         with:
-          workspaces: './src-tauri -> target'
-
-      - name: Install frontend dependencies
-        run: npm ci
-
-      - name: Build frontend application
-        run: npm run build
-
-      - name: Build and Publish Tauri Application
-        uses: tauri-apps/tauri-action@v0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-        with:
-          tagName: ${{ github.ref_name }}
-          releaseName: 'SoundCloud Desktop ${{ github.ref_name }}'
-          releaseBody: |
+          name: "SoundCloud Desktop ${{ github.ref_name }}"
+          body: |
             ## SoundCloud Desktop ${{ github.ref_name }}
 
-            A lightweight, secure, native-feeling desktop client for SoundCloud built with Tauri v2.
+            Pure native Rust desktop client for SoundCloud built with `iced` (`wgpu`), `symphonia`, `cpal`, and `reqwest` — zero WebView2 and zero Node.js runtime.
 
-            ### Features
-            - Embedded SoundCloud with persistent login
-            - Real-time Discord Rich Presence with "Listening to" status and live progress bar
-            - Audio ad blocking between tracks & visual banner removal
-            - Multi-protocol proxy support (HTTP, HTTPS, SOCKS4, SOCKS5) with authenticated relay
-            - Frameless custom titlebar, system tray integration, and deep charcoal dark theme
-            - Cryptographically signed auto-updates
-          releaseDraft: false
+            ### Highlights
+            - Native playback for Progressive MP3, HLS MP3, and HLS fMP4/AAC streams
+            - Interactive waveform scrubbing, comment pins, and comment composer
+            - Multi-protocol proxy support (`HTTP`, `HTTPS`, `SOCKS4`, `SOCKS5`) with credential redaction
+            - Discord Rich Presence (`ActivityType::Listening`), Windows SMTC media keys, and system tray
+            - `Dark Gray` and `AMOLED` themes with dynamic cover ambient glow
+            - Optional SHA-256-verified `yt-dlp.exe` fallback bundled in the `.zip` archive (updatable in `Settings -> PLAYBACK`)
+            - Automatic safe cleanup of legacy v0.1.x–v0.2.x WebView2/Widevine files on first launch (preserves `settings.json`)
+            - Portable single `.exe` and `.zip` archive with SHA-256 checksums
+
+            > Widevine DRM tracks fall back to the bundled/optional `yt-dlp` binary when enabled; Go+ and region-blocked tracks remain reported honestly.
+          files: |
+            release-dist/soundcloud-desktop.exe
+            release-dist/soundcloud-desktop-*.zip
+            release-dist/SHA256SUMS.txt
+          draft: false
           prerelease: false

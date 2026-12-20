@@ -30,8 +30,8 @@ use sc_audio::{
 };
 use sc_core::{
     cleanup_legacy_artifacts, default_config_dir, default_local_data_dir, default_settings_path,
-    download_or_update_ytdlp, is_allowed_release_url, normalize_datadome_cookie,
-    normalize_oauth_token, preserve_server_managed_fields, probe_ytdlp,
+    download_or_update_ytdlp, format_update_error, is_allowed_release_url,
+    normalize_datadome_cookie, normalize_oauth_token, preserve_server_managed_fields, probe_ytdlp,
     redact_credentials_in_text, validate_proxy_url, AppSettings, DiscordRpcHandle, GetMeError,
     MediaCache, MediaCacheConfig, ProfileUpdateFields, ProxyTestDetails, SoundCloudClient,
     StreamUnavailableReason, ThemeMode, TrackPayload, UpdateInfo, YtdlpStatus,
@@ -615,8 +615,10 @@ pub enum Message {
     },
     /// Periodic low-frequency tick keeping Discord status pill fresh while visible.
     StatusTick,
+    /// Triggers a manual GitHub Releases update check.
+    CheckForUpdates,
     /// GitHub Releases update check completed.
-    UpdateChecked(Option<UpdateInfo>),
+    UpdateChecked(Result<Option<UpdateInfo>, String>),
 }
 
 #[derive(Clone)]
@@ -845,6 +847,8 @@ pub struct ScApp {
     settings_save_seq: u64,
     discord_status: String,
     available_update: Option<UpdateInfo>,
+    update_checking: bool,
+    update_error: Option<String>,
 }
 
 impl Drop for ScApp {
@@ -1088,13 +1092,20 @@ impl ScApp {
             settings_save_seq: 0,
             discord_status,
             available_update: None,
+            update_checking: true,
+            update_error: None,
         };
 
         let update_client = app.sc_client.clone();
         let mut tasks = vec![
             app.fetch_discover_task(),
             Task::perform(
-                async move { update_client.check_for_update().await.ok().flatten() },
+                async move {
+                    update_client
+                        .check_for_update()
+                        .await
+                        .map_err(|e| format_update_error(&e))
+                },
                 Message::UpdateChecked,
             ),
             Task::perform(
@@ -3065,8 +3076,36 @@ impl ScApp {
                 self.discord_status = self.discord.status();
                 Task::none()
             }
-            Message::UpdateChecked(opt) => {
-                self.available_update = opt;
+            Message::CheckForUpdates => {
+                if self.update_checking {
+                    return Task::none();
+                }
+                self.update_checking = true;
+                self.update_error = None;
+                let client = self.sc_client.clone();
+                Task::perform(
+                    async move {
+                        client
+                            .check_for_update()
+                            .await
+                            .map_err(|e| format_update_error(&e))
+                    },
+                    Message::UpdateChecked,
+                )
+            }
+            Message::UpdateChecked(res) => {
+                self.update_checking = false;
+                match res {
+                    Ok(opt) => {
+                        self.available_update = opt;
+                        self.update_error = None;
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "update check failed");
+                        self.available_update = None;
+                        self.update_error = Some(err);
+                    }
+                }
                 Task::none()
             }
         }
@@ -4082,6 +4121,9 @@ impl ScApp {
                     max_width: (self.window_width - 48.0).clamp(460.0, 620.0),
                     theme_seg_pos: self.motion.theme_seg_pos.value(),
                     proxy_seg_pos: self.motion.proxy_seg_pos.value(),
+                    update_checking: self.update_checking,
+                    available_update: self.available_update.as_ref(),
+                    update_error: self.update_error.as_deref(),
                     error: self.settings_error.as_deref(),
                 },
                 modals::AddToPlaylistModalView {

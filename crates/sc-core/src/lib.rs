@@ -27,8 +27,8 @@ pub use soundcloud::{
     MAX_WAVEFORM_RESPONSE_BYTES,
 };
 pub use updater::{
-    is_allowed_release_url, is_newer_version, parse_latest_release, UpdateInfo, CURRENT_VERSION,
-    GITHUB_RELEASES_API,
+    format_update_error, is_allowed_release_url, is_newer_version, parse_latest_release,
+    UpdateInfo, CURRENT_VERSION, GITHUB_RELEASES_API,
 };
 pub use ytdlp::{
     download_matched_video_audio, download_or_update_ytdlp, is_allowed_ytdlp_download_url,

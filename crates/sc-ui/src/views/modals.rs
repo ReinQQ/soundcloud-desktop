@@ -18,7 +18,7 @@ use iced::widget::{
     text, text_input, toggler, Stack,
 };
 use iced::{Alignment, Border, Color, ContentFit, Element, Length, Padding};
-use sc_core::{ProxyTestDetails, ThemeMode, YtdlpStatus};
+use sc_core::{ProxyTestDetails, ThemeMode, UpdateInfo, YtdlpStatus, CURRENT_VERSION};
 
 const BTN_H: f32 = 34.0;
 
@@ -68,6 +68,12 @@ pub struct SettingsModalView<'a> {
     pub theme_seg_pos: f32,
     /// Animated sliding index (`0.0..=3.0`) for `HTTP | HTTPS | SOCKS4 | SOCKS5`.
     pub proxy_seg_pos: f32,
+    /// Whether a GitHub Releases update check is currently in flight.
+    pub update_checking: bool,
+    /// Newly available GitHub Release, if found.
+    pub available_update: Option<&'a UpdateInfo>,
+    /// Specific redacted error from the last update check, if it failed.
+    pub update_error: Option<&'a str>,
     /// Inline validation or save error.
     pub error: Option<&'a str>,
 }
@@ -835,6 +841,49 @@ fn settings_card<'a>(v: SettingsModalView<'a>, pal: AppPalette) -> Element<'a, M
         Message::DraftMinimizeToTrayChanged,
         pal,
     ));
+
+    content = content.push(space::vertical().height(Length::Fixed(4.0)));
+    content = content.push(modal_divider(pal));
+    content = content.push(space::vertical().height(Length::Fixed(4.0)));
+    content = content.push(section_eyebrow("SOFTWARE UPDATES", pal));
+    let (upd_status, upd_color) = if v.update_checking {
+        (format!("v{CURRENT_VERSION} — Checking…"), pal.text_muted)
+    } else if let Some(info) = v.available_update {
+        (
+            format!("v{CURRENT_VERSION} — Update available: v{}", info.version),
+            STATUS_OK,
+        )
+    } else if let Some(err) = v.update_error {
+        (format!("v{CURRENT_VERSION} — {err}"), STATUS_ERR)
+    } else {
+        (format!("v{CURRENT_VERSION} — Up to date"), pal.text_secondary)
+    };
+    let mut upd_row = row![
+        text(upd_status)
+            .size(11.0)
+            .font(FONT_MONO)
+            .color(upd_color),
+        space::horizontal(),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+    if let Some(info) = v.available_update {
+        upd_row = upd_row.push(uniform_btn(
+            "Open",
+            false,
+            true,
+            Message::OpenExternalUrl(info.html_url.clone()),
+            pal,
+        ));
+    }
+    upd_row = upd_row.push(uniform_btn(
+        if v.update_checking { "Checking…" } else { "Check" },
+        false,
+        !v.update_checking,
+        Message::CheckForUpdates,
+        pal,
+    ));
+    content = content.push(upd_row);
 
     content = content.push(space::vertical().height(Length::Fixed(4.0)));
     content = content.push(modal_divider(pal));

@@ -108,6 +108,30 @@ pub fn is_allowed_release_url(raw: &str) -> bool {
     raw.trim().starts_with(ALLOWED_RELEASE_PREFIX)
 }
 
+/// Formats an update-check [`ScError`] into a concise, redacted user-facing status string.
+#[must_use]
+pub fn format_update_error(err: &ScError) -> String {
+    match err {
+        ScError::ProxyAuthRequired(_) => "Proxy authentication required (HTTP 407)".to_string(),
+        ScError::Http { status: 403, message }
+            if message.to_ascii_lowercase().contains("rate limit") =>
+        {
+            "GitHub API rate limit reached (HTTP 403)".to_string()
+        }
+        ScError::Http { status, .. } => format!("GitHub API returned HTTP {status}"),
+        ScError::Network(msg) => {
+            let lower = msg.to_ascii_lowercase();
+            if lower.contains("timed out") || lower.contains("timeout") {
+                "Update check timed out".to_string()
+            } else {
+                "Network error contacting GitHub".to_string()
+            }
+        }
+        ScError::Parse(_) => "Invalid release response from GitHub".to_string(),
+        other => redact_credentials_in_text(&other.to_string()),
+    }
+}
+
 impl SoundCloudClient {
     /// Checks GitHub Releases for a newer stable version through the configured HTTP client/proxy.
     ///
@@ -116,6 +140,7 @@ impl SoundCloudClient {
     /// Returns [`ScError`] on network, HTTP, size-limit, or JSON validation failures.
     pub async fn check_for_update(&self) -> Result<Option<UpdateInfo>, ScError> {
         let client = self.http_client().await;
+        tracing::info!(current = CURRENT_VERSION, "checking github releases for updates");
         let resp = client
             .get(GITHUB_RELEASES_API)
             .header(
@@ -126,20 +151,73 @@ impl SoundCloudClient {
             .timeout(UPDATE_CHECK_TIMEOUT)
             .send()
             .await
-            .map_err(|e| ScError::Network(redact_credentials_in_text(&e.to_string())))?;
+            .map_err(|e| {
+                let err = ScError::Network(redact_credentials_in_text(&e.to_string()));
+                tracing::warn!(error = %format_update_error(&err), "update check request failed");
+                err
+            })?;
 
         let status = resp.status();
+        let rate_limited = status == reqwest::StatusCode::FORBIDDEN
+            && resp
+                .headers()
+                .get("x-ratelimit-remaining")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.trim() == "0");
         if status == reqwest::StatusCode::NOT_FOUND {
+            tracing::info!(status = 404, "no published github release found");
             return Ok(None);
         }
-        if !status.is_success() {
-            return Err(ScError::Http {
-                status: status.as_u16(),
-                message: "github release check failed".to_string(),
-            });
+        if status == reqwest::StatusCode::PROXY_AUTHENTICATION_REQUIRED {
+            let err = ScError::ProxyAuthRequired("http 407".to_string());
+            tracing::warn!(status = 407, "update check proxy auth required");
+            return Err(err);
         }
-        let body = read_response_bytes_bounded(resp, MAX_RELEASE_JSON_BYTES).await?;
-        parse_latest_release(&body, CURRENT_VERSION)
+        if !status.is_success() {
+            let msg = if rate_limited {
+                "github api rate limit exceeded".to_string()
+            } else {
+                "github release check failed".to_string()
+            };
+            let err = ScError::Http {
+                status: status.as_u16(),
+                message: msg,
+            };
+            tracing::warn!(
+                status = status.as_u16(),
+                rate_limited,
+                "update check returned non-success status"
+            );
+            return Err(err);
+        }
+        let body = read_response_bytes_bounded(resp, MAX_RELEASE_JSON_BYTES)
+            .await
+            .inspect_err(|e| {
+                tracing::warn!(error = %format_update_error(e), "update check body read failed");
+            })?;
+        match parse_latest_release(&body, CURRENT_VERSION) {
+            Ok(Some(info)) => {
+                tracing::info!(
+                    status = status.as_u16(),
+                    current = CURRENT_VERSION,
+                    latest = %info.version,
+                    "update available"
+                );
+                Ok(Some(info))
+            }
+            Ok(None) => {
+                tracing::info!(
+                    status = status.as_u16(),
+                    current = CURRENT_VERSION,
+                    "app is up to date"
+                );
+                Ok(None)
+            }
+            Err(e) => {
+                tracing::warn!(error = %format_update_error(&e), "update check payload invalid");
+                Err(e)
+            }
+        }
     }
 }
 
@@ -167,5 +245,31 @@ mod tests {
 
         let draft = br#"{"tag_name":"v0.9.0","html_url":"https://github.com/ReinQQ/soundcloud-desktop/releases/tag/v0.9.0","draft":true}"#;
         assert!(matches!(parse_latest_release(draft, "0.3.0"), Ok(None)));
+    }
+
+    #[test]
+    fn format_update_error_reports_specific_causes() {
+        assert_eq!(
+            format_update_error(&ScError::Http {
+                status: 403,
+                message: "github api rate limit exceeded".to_string(),
+            }),
+            "GitHub API rate limit reached (HTTP 403)"
+        );
+        assert_eq!(
+            format_update_error(&ScError::Http {
+                status: 502,
+                message: "github release check failed".to_string(),
+            }),
+            "GitHub API returned HTTP 502"
+        );
+        assert_eq!(
+            format_update_error(&ScError::Network("request timed out".to_string())),
+            "Update check timed out"
+        );
+        assert_eq!(
+            format_update_error(&ScError::ProxyAuthRequired("http 407".to_string())),
+            "Proxy authentication required (HTTP 407)"
+        );
     }
 }

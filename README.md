@@ -1,4 +1,4 @@
-# SoundCloud Desktop (`v0.3.1`)
+# SoundCloud Desktop (`v0.3.0`)
 
 Pure native Rust desktop client for SoundCloud built with `iced 0.14.0` (`wgpu`), `symphonia`, `cpal`, and `reqwest` — **zero WebView2** and **zero Node.js runtime**.
 

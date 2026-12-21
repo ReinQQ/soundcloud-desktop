@@ -1,16 +1,16 @@
 //! Embedded vector SVG icons rendered crisply at any DPI.
 
+use crate::canvas_widgets::brand_logo_backdrop;
+use crate::theme::AccentGradient;
 use iced::widget::svg::{self, Handle, Svg};
-use iced::{Color, Length};
+use iced::widget::{container, stack};
+use iced::{Color, Element, Length};
 
-const BRAND_ICON_SVG: &[u8] = include_bytes!("../assets/icons/app-icon.svg");
+const ICON_SOUNDCLOUD_CLOUD: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" shape-rendering="geometricPrecision"><path fill="currentColor" d="M23.999 14.165c-.052 1.796-1.612 3.169-3.4 3.169h-8.18a.68.68 0 0 1-.675-.683V7.862a.747.747 0 0 1 .452-.724s.75-.513 2.333-.513a5.364 5.364 0 0 1 2.763.755 5.433 5.433 0 0 1 2.57 3.54c.282-.08.574-.121.868-.12.884 0 1.73.358 2.347.992s.948 1.49.922 2.373ZM10.721 8.421c.247 2.98.427 5.697 0 8.672a.264.264 0 0 1-.53 0c-.395-2.946-.22-5.718 0-8.672a.264.264 0 0 1 .53 0ZM9.072 9.448c.285 2.659.37 4.986-.006 7.655a.277.277 0 0 1-.55 0c-.331-2.63-.256-5.02 0-7.655a.277.277 0 0 1 .556 0Zm-1.663-.257c.27 2.726.39 5.171 0 7.904a.266.266 0 0 1-.532 0c-.38-2.69-.257-5.21 0-7.904a.266.266 0 0 1 .532 0Zm-1.647.77a26.108 26.108 0 0 1-.008 7.147.272.272 0 0 1-.542 0 27.955 27.955 0 0 1 0-7.147.275.275 0 0 1 .55 0Zm-1.67 1.769c.421 1.865.228 3.5-.029 5.388a.257.257 0 0 1-.514 0c-.21-1.858-.398-3.549 0-5.389a.272.272 0 0 1 .543 0Zm-1.655-.273c.388 1.897.26 3.508-.01 5.412-.026.28-.514.283-.54 0-.244-1.878-.347-3.54-.01-5.412a.283.283 0 0 1 .56 0Zm-1.668.911c.4 1.268.257 2.292-.026 3.572a.257.257 0 0 1-.514 0c-.241-1.262-.354-2.312-.023-3.572a.283.283 0 0 1 .563 0Z"/></svg>"#;
 
-const ICON_PLAY: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="currentColor" d="M7.5 5.25a1.25 1.25 0 0 1 1.9-1.07l10.2 6.75a1.25 1.25 0 0 1 0 2.14l-10.2 6.75a1.25 1.25 0 0 1-1.9-1.07V5.25Z"/></svg>"#;
-const ICON_PAUSE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect x="6.5" y="4.75" width="3.75" height="14.5" rx="1.25" fill="currentColor"/><rect x="13.75" y="4.75" width="3.75" height="14.5" rx="1.25" fill="currentColor"/></svg>"#;
-const ICON_PREV: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect x="5.5" y="5.5" width="2" height="13" rx="1" fill="currentColor"/><path fill="currentColor" d="M18 6.1a1 1 0 0 0-1.56-.83l-7.8 5.9a1 1 0 0 0 0 1.66l7.8 5.9A1 1 0 0 0 18 17.9V6.1Z"/></svg>"#;
-const ICON_NEXT: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect x="16.5" y="5.5" width="2" height="13" rx="1" fill="currentColor"/><path fill="currentColor" d="M6 6.1a1 1 0 0 1 1.56-.83l7.8 5.9a1 1 0 0 1 0 1.66l-7.8 5.9A1 1 0 0 1 6 17.9V6.1Z"/></svg>"#;
-const ICON_SHUFFLE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 3 21 3 21 8"/><line x1="4" y1="20" x2="21" y2="3"/><polyline points="21 16 21 21 16 21"/><line x1="15" y1="15" x2="21" y2="21"/><line x1="4" y1="4" x2="9" y2="9"/></svg>"#;
-const ICON_REPEAT: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polyline points="17 2 21 6 17 10"/><path d="M3 11V9a3 3 0 0 1 3-3h15"/><polyline points="7 22 3 18 7 14"/><path d="M21 13v2a3 3 0 0 1-3 3H3"/></svg>"#;
+const ICON_PLAY: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" shape-rendering="geometricPrecision"><path fill="currentColor" d="M7.5 5.25a1.25 1.25 0 0 1 1.9-1.07l10.2 6.75a1.25 1.25 0 0 1 0 2.14l-10.2 6.75a1.25 1.25 0 0 1-1.9-1.07V5.25Z"/></svg>"#;
+const ICON_PAUSE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" shape-rendering="geometricPrecision"><rect x="6.5" y="4.75" width="3.75" height="14.5" rx="1.25" fill="currentColor"/><rect x="13.75" y="4.75" width="3.75" height="14.5" rx="1.25" fill="currentColor"/></svg>"#;
+const ICON_SHUFFLE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" shape-rendering="geometricPrecision"><polyline points="16 3 21 3 21 8"/><line x1="4" y1="20" x2="21" y2="3"/><polyline points="21 16 21 21 16 21"/><line x1="15" y1="15" x2="21" y2="21"/><line x1="4" y1="4" x2="9" y2="9"/></svg>"#;
 const ICON_HEART_OUTLINE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M20.4 4.9a5.2 5.2 0 0 0-7.4 0L12 5.9l-1-1a5.2 5.2 0 0 0-7.4 7.4l1 1L12 20.6l7.4-7.3 1-1a5.2 5.2 0 0 0 0-7.4Z"/></svg>"#;
 const ICON_HEART_FILLED: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="currentColor" d="M20.4 4.9a5.2 5.2 0 0 0-7.4 0L12 5.9l-1-1a5.2 5.2 0 0 0-7.4 7.4l1 1L12 20.6l7.4-7.3 1-1a5.2 5.2 0 0 0 0-7.4Z"/></svg>"#;
 const ICON_QUEUE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect x="4" y="5.65" width="16" height="1.75" rx="0.875" fill="currentColor"/><rect x="4" y="11.125" width="10" height="1.75" rx="0.875" fill="currentColor"/><rect x="4" y="16.6" width="10" height="1.75" rx="0.875" fill="currentColor"/><path fill="currentColor" d="M16.5 11.4a.7.7 0 0 1 1.08-.59l4.2 2.8a.7.7 0 0 1 0 1.18l-4.2 2.8a.7.7 0 0 1-1.08-.59v-5.6Z"/></svg>"#;
@@ -38,13 +38,23 @@ const ICON_LOCK: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 
 const ICON_EYE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 12s3.5-6.5 9.5-6.5S21.5 12 21.5 12s-3.5 6.5-9.5 6.5S2.5 12 2.5 12Z"/><circle cx="12" cy="12" r="2.75"/></svg>"#;
 const ICON_EYE_OFF: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M10.6 5.6A9.8 9.8 0 0 1 12 5.5c6 0 9.5 6.5 9.5 6.5a17.5 17.5 0 0 1-2.5 3.4"/><path d="M6.6 6.6A17.7 17.7 0 0 0 2.5 12s3.5 6.5 9.5 6.5a9.7 9.7 0 0 0 5.4-1.6"/><path d="M9.9 9.9a3 3 0 0 0 4.2 4.2"/><line x1="3.5" y1="3.5" x2="20.5" y2="20.5"/></svg>"#;
 const ICON_ALERT: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><rect x="11.1" y="7.1" width="1.8" height="6.2" rx="0.9" fill="currentColor" stroke="none"/><circle cx="12" cy="16.4" r="1.15" fill="currentColor" stroke="none"/></svg>"#;
+const ICON_EQUALIZER: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" shape-rendering="geometricPrecision"><rect x="5" y="4.5" width="2" height="15" rx="1" fill="currentColor" opacity="0.55"/><rect x="11" y="4.5" width="2" height="15" rx="1" fill="currentColor" opacity="0.55"/><rect x="17" y="4.5" width="2" height="15" rx="1" fill="currentColor" opacity="0.55"/><circle cx="6" cy="9.2" r="2.2" fill="currentColor"/><circle cx="12" cy="14.8" r="2.2" fill="currentColor"/><circle cx="18" cy="10.8" r="2.2" fill="currentColor"/></svg>"#;
 
-/// Renders the embedded coral-red SoundCloud emblem at `size` pixels.
+/// Renders the dynamic SoundCloud cloud emblem over an MSAA rounded-square `gradient` badge.
 #[must_use]
-pub fn brand_logo<'a>(size: f32) -> Svg<'a> {
-    svg::Svg::new(Handle::from_memory(BRAND_ICON_SVG))
-        .width(Length::Fixed(size))
-        .height(Length::Fixed(size))
+pub fn brand_logo<'a, Message: 'a>(size: f32, gradient: AccentGradient) -> Element<'a, Message> {
+    let cloud = tinted(ICON_SOUNDCLOUD_CLOUD, size * 0.75, Color::WHITE);
+    container(stack![
+        brand_logo_backdrop(size, gradient),
+        container(cloud)
+            .width(Length::Fixed(size))
+            .height(Length::Fixed(size))
+            .center_x(Length::Fixed(size))
+            .center_y(Length::Fixed(size)),
+    ])
+    .width(Length::Fixed(size))
+    .height(Length::Fixed(size))
+    .into()
 }
 
 fn tinted<'a>(bytes: &'static [u8], size: f32, color: Color) -> Svg<'a> {
@@ -64,25 +74,10 @@ pub fn play<'a>(size: f32, color: Color) -> Svg<'a> {
 pub fn pause<'a>(size: f32, color: Color) -> Svg<'a> {
     tinted(ICON_PAUSE, size, color)
 }
-/// Previous track icon.
-#[must_use]
-pub fn prev<'a>(size: f32, color: Color) -> Svg<'a> {
-    tinted(ICON_PREV, size, color)
-}
-/// Next track icon.
-#[must_use]
-pub fn next<'a>(size: f32, color: Color) -> Svg<'a> {
-    tinted(ICON_NEXT, size, color)
-}
 /// Shuffle icon.
 #[must_use]
 pub fn shuffle<'a>(size: f32, color: Color) -> Svg<'a> {
     tinted(ICON_SHUFFLE, size, color)
-}
-/// Repeat icon.
-#[must_use]
-pub fn repeat<'a>(size: f32, color: Color) -> Svg<'a> {
-    tinted(ICON_REPEAT, size, color)
 }
 /// Like heart icon (filled when `liked` is `true`).
 #[must_use]
@@ -217,6 +212,11 @@ pub fn eye_off<'a>(size: f32, color: Color) -> Svg<'a> {
 pub fn alert<'a>(size: f32, color: Color) -> Svg<'a> {
     tinted(ICON_ALERT, size, color)
 }
+/// Crisp 3-slider equalizer icon for the bottom player dock EQ popover trigger.
+#[must_use]
+pub fn equalizer<'a>(size: f32, color: Color) -> Svg<'a> {
+    tinted(ICON_EQUALIZER, size, color)
+}
 
 #[cfg(test)]
 mod tests {
@@ -233,12 +233,10 @@ mod tests {
     #[test]
     fn inline_svgs_have_no_degenerate_axis_aligned_lines() {
         let icons: &[(&str, &[u8])] = &[
+            ("cloud", ICON_SOUNDCLOUD_CLOUD),
             ("play", ICON_PLAY),
             ("pause", ICON_PAUSE),
-            ("prev", ICON_PREV),
-            ("next", ICON_NEXT),
             ("shuffle", ICON_SHUFFLE),
-            ("repeat", ICON_REPEAT),
             ("heart_outline", ICON_HEART_OUTLINE),
             ("heart_filled", ICON_HEART_FILLED),
             ("queue", ICON_QUEUE),
@@ -266,6 +264,7 @@ mod tests {
             ("lock", ICON_LOCK),
             ("eye", ICON_EYE),
             ("eye_off", ICON_EYE_OFF),
+            ("equalizer", ICON_EQUALIZER),
         ];
 
         for (name, bytes) in icons {

@@ -25,6 +25,7 @@ const MAX_SEGMENT_BYTES: usize = 16 * 1024 * 1024;
 const PREFETCH_LOOKAHEAD: usize = 3;
 const PROGRESSIVE_CHANNEL_CAP: usize = 16;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
+const ALT_DIRECT_STALL_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_MASTER_HOPS: usize = 2;
 
 /// Shared failure latch written by async fetchers and inspected by the decoder thread.
@@ -303,7 +304,19 @@ impl AltBufferedSource {
         tracing::debug!(headers = ?hdr_names, "fetching buffered alt audio stream");
         let resp = tokio::select! {
             _ = cancel.cancelled() => return Err(AudioError::Cancelled),
-            res = req.send() => res.map_err(|e| AudioError::Network(redact_credentials_in_text(&e.to_string())))?,
+            res = tokio::time::timeout(ALT_DIRECT_STALL_TIMEOUT, req.send()) => {
+                match res {
+                    Ok(Ok(r)) => r,
+                    Ok(Err(e)) => {
+                        return Err(AudioError::Network(redact_credentials_in_text(&e.to_string())));
+                    }
+                    Err(_) => {
+                        return Err(AudioError::Network(
+                            "direct alt audio response timed out".to_string(),
+                        ));
+                    }
+                }
+            }
         };
         let status = resp.status();
         tracing::debug!(
@@ -344,10 +357,10 @@ impl AltBufferedSource {
         loop {
             let next = tokio::select! {
                 _ = cancel.cancelled() => return Err(AudioError::Cancelled),
-                item = stream.try_next() => item,
+                item = tokio::time::timeout(ALT_DIRECT_STALL_TIMEOUT, stream.try_next()) => item,
             };
             match next {
-                Ok(Some(chunk)) => {
+                Ok(Ok(Some(chunk))) => {
                     let next_len = buf.len().checked_add(chunk.len()).ok_or_else(|| {
                         AudioError::Http {
                             status: 413,
@@ -370,9 +383,14 @@ impl AltBufferedSource {
                         );
                     }
                 }
-                Ok(None) => break,
-                Err(e) => {
+                Ok(Ok(None)) => break,
+                Ok(Err(e)) => {
                     return Err(AudioError::Network(redact_credentials_in_text(&e.to_string())));
+                }
+                Err(_) => {
+                    return Err(AudioError::Network(
+                        "direct alt audio stream stalled".to_string(),
+                    ));
                 }
             }
         }

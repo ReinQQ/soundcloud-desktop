@@ -36,7 +36,7 @@ pub fn view<'a>(
 ) -> Element<'a, Message> {
     let brand = mouse_area(
         row![
-            icons::brand_logo(20.0),
+            icons::brand_logo(20.0, pal.accent_gradient),
             text("SoundCloud")
                 .size(12)
                 .font(FONT_UI_SEMIBOLD)
@@ -123,7 +123,7 @@ pub fn view<'a>(
             button(
                 row![
                     status_dot(STATUS_OK),
-                    text(format!("v{}", upd.version))
+                    text(format!("Update v{}", upd.version))
                         .size(11)
                         .font(FONT_UI_MEDIUM)
                         .color(STATUS_OK),
@@ -132,9 +132,12 @@ pub fn view<'a>(
                 .align_y(Alignment::Center),
             )
             .padding([5, 9])
-            .on_press(Message::OpenExternalUrl(upd.html_url.clone()))
+            .on_press(Message::StartSelfUpdate)
             .style(theme::ghost_button(pal, 6.0)),
-            compact_tooltip(format!("Update {} available", upd.tag_name), pal),
+            compact_tooltip(
+                format!("Install {} (SHA-256 verified)", upd.tag_name),
+                pal,
+            ),
             tooltip::Position::Bottom,
         )
         .into(),
@@ -176,6 +179,25 @@ pub fn view<'a>(
             .center_x(Length::Fixed(22.0))
             .center_y(Length::Fixed(22.0)),
         compact_tooltip(discord_tip.to_string(), pal),
+        tooltip::Position::Bottom,
+    );
+
+    let mini_btn = tooltip(
+        button(
+            container(
+                text("⧉")
+                    .size(13.0)
+                    .color(pal.text_secondary),
+            )
+            .width(Length::Fixed(30.0))
+            .height(Length::Fixed(30.0))
+            .center_x(Length::Fixed(30.0))
+            .center_y(Length::Fixed(30.0)),
+        )
+        .padding(0)
+        .on_press(Message::ToggleMiniPlayer)
+        .style(theme::ghost_button(pal, 7.0)),
+        compact_tooltip("Mini-Player (Ctrl+M)".to_string(), pal),
         tooltip::Position::Bottom,
     );
 
@@ -306,6 +328,7 @@ pub fn view<'a>(
             update_pill,
             proxy_dot,
             discord_dot,
+            mini_btn,
             settings_btn,
             account_btn,
             space::horizontal().width(Length::Fixed(6.0)),

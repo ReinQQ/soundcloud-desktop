@@ -592,6 +592,44 @@ fn has_datadome_headers(headers: &reqwest::header::HeaderMap) -> bool {
     })
 }
 
+/// Extracts and normalizes any rotated `datadome` cookie from HTTP `Set-Cookie` headers.
+///
+/// Ignores empty or deletion (`Max-Age=0`) cookies and returns the last valid value if
+/// multiple `datadome` `Set-Cookie` headers appear in the same response.
+#[must_use]
+pub fn extract_datadome_set_cookie(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    let mut latest: Option<String> = None;
+    for raw in headers.get_all(reqwest::header::SET_COOKIE) {
+        let Ok(header_str) = raw.to_str() else {
+            continue;
+        };
+        let mut segments = header_str.split(';');
+        let Some(first) = segments.next() else {
+            continue;
+        };
+        let Some((name, val)) = first.split_once('=') else {
+            continue;
+        };
+        if !name.trim().eq_ignore_ascii_case("datadome") {
+            continue;
+        }
+        let is_delete = segments.any(|attr| {
+            let trimmed = attr.trim();
+            trimmed
+                .split_once('=')
+                .is_some_and(|(k, v)| k.trim().eq_ignore_ascii_case("max-age") && v.trim() == "0")
+        });
+        if is_delete {
+            continue;
+        }
+        let clean = crate::settings::normalize_datadome_cookie(val);
+        if !clean.is_empty() {
+            latest = Some(clean);
+        }
+    }
+    latest
+}
+
 fn content_type_header(headers: &reqwest::header::HeaderMap) -> Option<String> {
     headers
         .get(reqwest::header::CONTENT_TYPE)
@@ -1224,7 +1262,10 @@ impl SoundCloudClient {
                 reqwest::header::ACCEPT,
                 "application/json, text/javascript, */*; q=0.01",
             )
-            .header(reqwest::header::ACCEPT_LANGUAGE, "en-US,en;q=0.9");
+            .header(reqwest::header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
+            .header("Sec-Fetch-Dest", "empty")
+            .header("Sec-Fetch-Mode", "cors")
+            .header("Sec-Fetch-Site", "same-site");
 
         if let Some(token) = oauth_token
             && !token.is_empty()
@@ -1242,6 +1283,35 @@ impl SoundCloudClient {
         }
 
         r
+    }
+
+    async fn capture_rotated_datadome(&self, headers: &reqwest::header::HeaderMap) {
+        let Some(fresh) = extract_datadome_set_cookie(headers) else {
+            return;
+        };
+        let unchanged = self
+            .settings
+            .read()
+            .ok()
+            .is_some_and(|g| g.datadome_cookie.as_deref() == Some(fresh.as_str()));
+        if unchanged {
+            return;
+        }
+        let fresh_len = fresh.len();
+        let snapshot = self.settings.write().ok().and_then(|mut guard| {
+            if guard.datadome_cookie.as_deref() == Some(fresh.as_str()) {
+                return None;
+            }
+            guard.datadome_cookie = Some(fresh);
+            Some(guard.clone())
+        });
+        let Some(to_save) = snapshot else {
+            return;
+        };
+        tracing::info!(len = fresh_len, "captured rotated datadome cookie");
+        if let Some(path) = self.settings_path.clone() {
+            let _ = AppSettings::save_to_path_async(path, to_save).await;
+        }
     }
 
     /// Returns the cached `client_id`, extracts a fresh one if missing, or falls back to a default.
@@ -1280,13 +1350,24 @@ impl SoundCloudClient {
     pub async fn extract_client_id(&self) -> Result<String, ScError> {
         let client = self.http_client().await;
         let epoch = self.cache_epoch();
-        let resp = client
+        let mut page_req = client
             .get("https://soundcloud.com")
             .header(reqwest::header::USER_AGENT, CHROME_USER_AGENT)
+            .header(reqwest::header::ACCEPT_LANGUAGE, "en-US,en;q=0.9");
+        if let Ok(guard) = self.settings.read()
+            && let Some(ref dd) = guard.datadome_cookie
+        {
+            let clean = crate::settings::normalize_datadome_cookie(dd);
+            if !clean.is_empty() {
+                page_req = page_req.header(reqwest::header::COOKIE, format!("datadome={clean}"));
+            }
+        }
+        let resp = page_req
             .send()
             .await
             .map_err(|e| ScError::Network(redact_credentials_in_text(&e.to_string())))?;
 
+        self.capture_rotated_datadome(resp.headers()).await;
         let status = resp.status();
         let ct = content_type_header(resp.headers());
         let has_dd = has_datadome_headers(resp.headers());
@@ -1424,6 +1505,7 @@ impl SoundCloudClient {
 
             match req.send().await {
                 Ok(resp) => {
+                    self.capture_rotated_datadome(resp.headers()).await;
                     let status = resp.status();
                     if status == reqwest::StatusCode::PROXY_AUTHENTICATION_REQUIRED {
                         return Err(ScError::ProxyAuthRequired(
@@ -2399,6 +2481,7 @@ impl SoundCloudClient {
                 .await
                 .map_err(|e| ScError::Network(redact_credentials_in_text(&e.to_string())))?;
 
+            self.capture_rotated_datadome(resp.headers()).await;
             let status = resp.status();
             let ct = content_type_header(resp.headers());
             let has_dd = has_datadome_headers(resp.headers());
@@ -2556,16 +2639,42 @@ impl SoundCloudClient {
         initial_track_id: Option<i64>,
         oauth_token: &str,
     ) -> Result<serde_json::Value, ScError> {
+        let tracks_vec: Vec<i64> = initial_track_id.into_iter().collect();
+        self.create_playlist_with_tracks(title, is_public, &tracks_vec, oauth_token)
+            .await
+    }
+
+    /// Creates a new SoundCloud playlist populated with `track_ids` (deduped, capped to 500 tracks).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScError`] on validation, network, HTTP, DataDome, or parsing failure.
+    pub async fn create_playlist_with_tracks(
+        &self,
+        title: &str,
+        is_public: bool,
+        track_ids: &[i64],
+        oauth_token: &str,
+    ) -> Result<serde_json::Value, ScError> {
         let clean_title = title.trim();
         if clean_title.is_empty() {
             return Err(ScError::InvalidInput("playlist title cannot be empty".to_string()));
         }
-        let tracks_vec: Vec<i64> = initial_track_id.into_iter().collect();
+        let mut deduped: Vec<i64> = Vec::with_capacity(track_ids.len().min(500));
+        let mut seen = HashSet::new();
+        for &id in track_ids {
+            if id > 0 && seen.insert(id) {
+                deduped.push(id);
+                if deduped.len() >= 500 {
+                    break;
+                }
+            }
+        }
         let payload = serde_json::json!({
             "playlist": {
                 "title": clean_title,
                 "sharing": if is_public { "public" } else { "private" },
-                "tracks": tracks_vec
+                "tracks": deduped
             }
         });
         let resp = self
@@ -2884,6 +2993,7 @@ impl SoundCloudClient {
                 redact_credentials_in_text(&e.to_string())
             ))
         })?;
+        self.capture_rotated_datadome(resp.headers()).await;
         let status = resp.status();
         let ct = content_type_header(resp.headers());
         let has_dd = has_datadome_headers(resp.headers());
@@ -3313,6 +3423,7 @@ impl SoundCloudClient {
                     continue;
                 }
             };
+            self.capture_rotated_datadome(resp.headers()).await;
 
             if resp.status() == reqwest::StatusCode::PROXY_AUTHENTICATION_REQUIRED {
                 return Err(ScError::ProxyAuthRequired(
@@ -3332,7 +3443,10 @@ impl SoundCloudClient {
                 }
                 retry_req = self.apply_browser_headers(retry_req, oauth_token);
                 match retry_req.send().await {
-                    Ok(r) => resp = r,
+                    Ok(r) => {
+                        self.capture_rotated_datadome(r.headers()).await;
+                        resp = r;
+                    }
                     Err(e) => {
                         last_transient_err =
                             Some(ScError::Network(redact_credentials_in_text(&e.to_string())));
@@ -4043,5 +4157,158 @@ mod tests {
         assert!(priv_res.is_ok_and(|r| r.status() == reqwest::StatusCode::UNAUTHORIZED));
         assert_eq!(hits.load(Ordering::SeqCst), 3);
         srv.abort();
+    }
+
+    #[test]
+    fn extract_datadome_set_cookie_normalizes_and_ignores_deletions() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.append(
+            reqwest::header::SET_COOKIE,
+            reqwest::header::HeaderValue::from_static("other=123; Path=/"),
+        );
+        assert_eq!(extract_datadome_set_cookie(&headers), None);
+
+        headers.append(
+            reqwest::header::SET_COOKIE,
+            reqwest::header::HeaderValue::from_static(
+                "DataDome=\"rotated_tok_1\"; Max-Age=31536000; Domain=.soundcloud.com; Path=/; Secure",
+            ),
+        );
+        assert_eq!(
+            extract_datadome_set_cookie(&headers),
+            Some("rotated_tok_1".to_string())
+        );
+
+        // Deletion cookie with Max-Age=0 must not erase a valid rotated value.
+        headers.append(
+            reqwest::header::SET_COOKIE,
+            reqwest::header::HeaderValue::from_static("datadome=; Max-Age=0; Path=/"),
+        );
+        assert_eq!(
+            extract_datadome_set_cookie(&headers),
+            Some("rotated_tok_1".to_string())
+        );
+
+        // Later valid Set-Cookie wins.
+        headers.append(
+            reqwest::header::SET_COOKIE,
+            reqwest::header::HeaderValue::from_static("datadome=rotated_tok_2; Path=/; HttpOnly"),
+        );
+        assert_eq!(
+            extract_datadome_set_cookie(&headers),
+            Some("rotated_tok_2".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn datadome_set_cookie_rotates_memory_disk_and_subsequent_read_write_headers() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = match TcpListener::bind("127.0.0.1:0").await {
+            Ok(l) => l,
+            Err(_) => return,
+        };
+        let addr = match listener.local_addr() {
+            Ok(a) => a,
+            Err(_) => return,
+        };
+
+        let captured = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let captured_srv = Arc::clone(&captured);
+
+        let srv = tokio::spawn(async move {
+            for idx in 0..2 {
+                let Ok((mut sock, _)) = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    listener.accept(),
+                )
+                .await
+                .unwrap_or(Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "timeout",
+                ))) else {
+                    break;
+                };
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req_str = String::from_utf8_lossy(&buf[..n]).into_owned();
+                if let Ok(mut g) = captured_srv.lock() {
+                    g.push(req_str);
+                }
+                let resp = if idx == 0 {
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nSet-Cookie: datadome=fresh_dd_999; Path=/; Secure\r\nContent-Length: 10\r\nConnection: close\r\n\r\n{\"id\":100}"
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "sc_core_dd_rotate_{}",
+            std::process::id()
+        ));
+        let settings_path = tmp_dir.join("settings.json");
+
+        let settings = Arc::new(RwLock::new(AppSettings {
+            proxy_enabled: false,
+            cached_client_id: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string()),
+            datadome_cookie: Some("old_dd_111".to_string()),
+            ..Default::default()
+        }));
+        let sc = SoundCloudClient::from_client(
+            Arc::clone(&settings),
+            Some(settings_path.clone()),
+            reqwest::Client::new(),
+        );
+
+        let get_url = format!("http://{addr}/playlists/100?client_id=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        let get_res = sc
+            .execute_api_request(reqwest::Method::GET, &get_url, &[], None, Some("tok-1"))
+            .await;
+        assert!(get_res.is_ok());
+
+        // In-memory and persisted settings must now carry the rotated datadome value.
+        assert_eq!(
+            settings.read().ok().and_then(|s| s.datadome_cookie.clone()),
+            Some("fresh_dd_999".to_string())
+        );
+        let disk = AppSettings::load_from_path(&settings_path);
+        assert_eq!(
+            disk.ok().and_then(|s| s.datadome_cookie),
+            Some("fresh_dd_999".to_string())
+        );
+
+        // Subsequent write (PUT) must transmit rotated Cookie and consistent browser headers.
+        let put_url = format!("http://{addr}/playlists/100?client_id=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        let put_res = sc
+            .execute_api_request(
+                reqwest::Method::PUT,
+                &put_url,
+                &[],
+                Some(serde_json::json!({"playlist": {"tracks": [1]}})),
+                Some("tok-1"),
+            )
+            .await;
+        assert!(put_res.is_ok());
+
+        if let Ok(reqs) = captured.lock() {
+            assert_eq!(reqs.len(), 2);
+            let req0_lc = reqs[0].to_ascii_lowercase();
+            let req1_lc = reqs[1].to_ascii_lowercase();
+            assert!(req0_lc.contains("cookie: datadome=old_dd_111"));
+            assert!(req0_lc.contains("origin: https://soundcloud.com"));
+            assert!(req0_lc.contains("sec-fetch-mode: cors"));
+            assert!(req1_lc.contains("cookie: datadome=fresh_dd_999"));
+            assert!(req1_lc.contains("origin: https://soundcloud.com"));
+            assert!(req1_lc.contains("sec-fetch-mode: cors"));
+        }
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

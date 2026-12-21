@@ -1,6 +1,6 @@
 //! Bounded LRU decoded artwork cache keeping GPU texture and RAM usage tight (48 MiB cap).
 
-use crate::models::extract_muted_accent_rgb;
+use crate::models::{extract_cover_gradient, extract_muted_accent_rgb};
 use iced::widget::image::Handle;
 use image::imageops::FilterType;
 use lru::LruCache;
@@ -33,12 +33,15 @@ pub struct DecodedArtwork {
     pub byte_len: usize,
     /// Muted dominant RGB accent extracted from the artwork.
     pub accent_rgb: [f32; 3],
+    /// Contrast-safe 2-color `(start, end)` gradient extracted for `Adaptive Cover Glow`.
+    pub accent_gradient: ([f32; 3], [f32; 3]),
 }
 
 struct TextureEntry {
     handle: Handle,
     max_dim: u32,
     accent_rgb: [f32; 3],
+    accent_gradient: ([f32; 3], [f32; 3]),
     byte_len: usize,
 }
 
@@ -86,6 +89,12 @@ impl ArtworkStore {
     #[must_use]
     pub fn peek_accent(&self, url: &str) -> Option<[f32; 3]> {
         self.entries.peek(url).map(|e| e.accent_rgb)
+    }
+
+    /// Returns the extracted 2-color `(start, end)` gradient for `url`, if cached.
+    #[must_use]
+    pub fn peek_gradient(&self, url: &str) -> Option<([f32; 3], [f32; 3])> {
+        self.entries.peek(url).map(|e| e.accent_gradient)
     }
 
     /// Claims a fetch for `url` at `max_dim`, skipping if already cached or in flight at >= `max_dim`.
@@ -148,6 +157,7 @@ impl ArtworkStore {
                 handle: art.handle,
                 max_dim: art.max_dim,
                 accent_rgb: art.accent_rgb,
+                accent_gradient: art.accent_gradient,
                 byte_len: art.byte_len,
             },
         ) {
@@ -179,6 +189,7 @@ pub async fn fetch_and_decode_artwork(
         max_dim,
         byte_len: decoded.byte_len,
         accent_rgb: decoded.accent_rgb,
+        accent_gradient: decoded.accent_gradient,
     })
 }
 
@@ -188,6 +199,7 @@ struct ResizedRgba {
     rgba: Vec<u8>,
     byte_len: usize,
     accent_rgb: [f32; 3],
+    accent_gradient: ([f32; 3], [f32; 3]),
 }
 
 fn decode_and_resize(bytes: &[u8], max_dim: u32) -> Option<ResizedRgba> {
@@ -203,12 +215,14 @@ fn decode_and_resize(bytes: &[u8], max_dim: u32) -> Option<ResizedRgba> {
     let rgba = rgba_img.into_raw();
     let byte_len = rgba.len();
     let accent_rgb = extract_muted_accent_rgb(&rgba);
+    let accent_gradient = extract_cover_gradient(&rgba);
     Some(ResizedRgba {
         width,
         height,
         rgba,
         byte_len,
         accent_rgb,
+        accent_gradient,
     })
 }
 
@@ -225,6 +239,7 @@ mod tests {
             max_dim,
             byte_len: bytes,
             accent_rgb: [0.5, 0.2, 0.2],
+            accent_gradient: ([1.0, 0.2, 0.3], [0.85, 0.1, 0.2]),
         };
 
         assert!(store.claim_fetch_dim("a", DIM_ROW));

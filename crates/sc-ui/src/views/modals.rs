@@ -3,29 +3,69 @@
 
 use crate::app::{ActiveModal, Message, ToastNotice};
 use crate::artwork::ArtworkStore;
-use crate::canvas_widgets::sliding_tab_backdrop;
+use crate::canvas_widgets::{pill_toggle, pill_toggle_at, sliding_tab_backdrop};
 use crate::icons;
-use crate::models::{truncate_ellipsis, UiPlaylist, UserProfile};
+use crate::models::{format_bytes, truncate_ellipsis, UiPlaylist, UserProfile};
 use crate::motion::clamp01;
 use crate::theme::{
-    self, AppPalette, FONT_MONO, FONT_UI_BOLD, FONT_UI_MEDIUM, FONT_UI_SEMIBOLD, STATUS_ERR,
-    STATUS_OK, STATUS_WARN,
+    self, AccentGradient, AppPalette, FONT_MONO, FONT_UI_BOLD, FONT_UI_MEDIUM, FONT_UI_SEMIBOLD,
+    STATUS_ERR, STATUS_OK, STATUS_WARN,
 };
 use crate::views::common::artwork_box;
 use iced::widget::image::{FilterMethod, Handle as ImageHandle, Image};
 use iced::widget::{
-    button, center, column, container, mouse_area, opaque, pick_list, row, scrollable, space,
-    text, text_input, toggler, Stack,
+    button, center, column, container, mouse_area, opaque, pick_list, row, scrollable, slider,
+    space, text, text_input, Stack,
 };
 use iced::{Alignment, Border, Color, ContentFit, Element, Length, Padding};
-use sc_core::{ProxyTestDetails, ThemeMode, UpdateInfo, YtdlpStatus, CURRENT_VERSION};
+use sc_audio::{EQ_BAND_LABELS, EQ_MAX_DB, EQ_MIN_DB};
+use sc_core::{
+    AccentPreset, CacheUsage, EqPreset, ProxyTestDetails, SnowMode, ThemeMode, UpdateInfo,
+    VisualizerMode, YtdlpStatus, CURRENT_VERSION,
+};
 
 const BTN_H: f32 = 34.0;
 
 /// View-only snapshot passed to [`view_modal`] for Settings modal fields.
 pub struct SettingsModalView<'a> {
+    /// Compact filter query typed at the top of the Settings modal.
+    pub search_query: &'a str,
     /// Draft theme mode.
     pub theme: ThemeMode,
+    /// Draft 2-color accent gradient preset (or `AdaptiveCoverGlow`).
+    pub accent_preset: AccentPreset,
+    /// Draft custom background image/GIF/WebP file path (`None` = solid surface).
+    pub custom_bg_path: Option<&'a str>,
+    /// Whether a background image or blur pass is currently decoding off-thread.
+    pub bg_loading: bool,
+    /// Optional status/cap notice from custom background decoding.
+    pub bg_status_note: Option<&'a str>,
+    /// Draft background dim scrim opacity (`0.0..=0.90`).
+    pub bg_dim: f32,
+    /// Draft one-shot background blur radius (`0..=24` px).
+    pub bg_blur: u8,
+    /// Draft translucent panel opacity over custom background (`0.35..=1.0`).
+    pub panel_opacity: f32,
+    /// Draft auto-match accent gradient from custom background toggle.
+    pub bg_auto_accent: bool,
+    /// Draft ambient canvas glow intensity (`0.0..=1.0`; `0.0` = Off / pure AMOLED).
+    pub ambient_glow_intensity: f32,
+    /// Draft falling snow overlay mode (`Off` / `Light` / `Heavy`).
+    pub snow_mode: SnowMode,
+    /// Draft live PCM audio visualizer mode (`Off` / `PlayerGlow` / `MinimalBars`).
+    pub visualizer_mode: VisualizerMode,
+    /// Live 5-band equalizer enable toggle.
+    pub eq_enabled: bool,
+    /// Live 5-band equalizer preset.
+    pub eq_preset: EqPreset,
+    /// Live smooth volume normalization toggle.
+    pub volume_normalization: bool,
+    /// Draft Windows global hotkeys toggle.
+    pub global_hotkeys_enabled: bool,
+    /// Latest computed disk cache usage breakdown (`None` while scanning).
+    pub cache_usage: Option<CacheUsage>,
+    /// Whether `Clear Cache` is currently running.
+    pub cache_clearing: bool,
     /// Draft proxy enabled flag.
     pub proxy_enabled: bool,
     /// Draft proxy URL string.
@@ -70,6 +110,10 @@ pub struct SettingsModalView<'a> {
     pub proxy_seg_pos: f32,
     /// Whether a GitHub Releases update check is currently in flight.
     pub update_checking: bool,
+    /// Whether a 1-click SHA-256 self-update download/verification is currently running.
+    pub update_installing: bool,
+    /// Optional status text while installing a verified update.
+    pub update_status_msg: Option<&'a str>,
     /// Newly available GitHub Release, if found.
     pub available_update: Option<&'a UpdateInfo>,
     /// Specific redacted error from the last update check, if it failed.
@@ -136,16 +180,42 @@ pub struct SignInModalView<'a> {
     pub error: Option<&'a str>,
 }
 
+/// View-only snapshot passed to [`view_eq_popover`] for the main-screen EQ popover.
+pub struct EqPopoverView {
+    /// Whether the 5-band equalizer is currently active (not bypassed).
+    pub enabled: bool,
+    /// Animated thumb position (`0.0` = off, `1.0` = on) for the EQ bypass toggle.
+    pub enabled_thumb: f32,
+    /// Currently selected EQ preset (`Custom` when sliders diverge from built-in presets).
+    pub preset: EqPreset,
+    /// Five band gains in dB (`-12.0..=+12.0`).
+    pub bands_db: [f32; 5],
+    /// Whether smooth volume normalization is enabled.
+    pub volume_normalization: bool,
+    /// Animated thumb position (`0.0` = off, `1.0` = on) for the normalization toggle.
+    pub norm_thumb: f32,
+    /// Eased open/close animation progress (`0.0..=1.0`).
+    pub progress: f32,
+    /// `true` while open; `false` during fade-out so clicks pass straight through.
+    pub interactive: bool,
+}
+
 fn modal_backdrop<'a>(
     content: Element<'a, Message>,
     pal: AppPalette,
     enter_progress: f32,
     allow_backdrop_close: bool,
+    interactive: bool,
 ) -> Element<'a, Message> {
     let p = clamp01(enter_progress);
     let scrim_alpha = pal.scrim_alpha * p;
-    let settle_top = 20.0 * (1.0 - p);
-    let settled = container(opaque(content)).padding(Padding {
+    let settle_top = 18.0 * (1.0 - p);
+    let card_body: Element<'a, Message> = if interactive {
+        opaque(content)
+    } else {
+        content
+    };
+    let settled = container(card_body).padding(Padding {
         top: settle_top,
         right: 0.0,
         bottom: 0.0,
@@ -158,7 +228,7 @@ fn modal_backdrop<'a>(
             background: Some(Color::from_rgba(0.0, 0.0, 0.0, scrim_alpha).into()),
             ..Default::default()
         });
-    if allow_backdrop_close {
+    if interactive && allow_backdrop_close {
         mouse_area(backdrop).on_press(Message::CloseModal).into()
     } else {
         backdrop.into()
@@ -242,11 +312,7 @@ fn switch_row<'a>(
             .into(),
     };
 
-    let sw = toggler(is_on)
-        .size(20.0)
-        .spacing(0)
-        .on_toggle(on_toggle)
-        .style(theme::switch_style(pal));
+    let sw = pill_toggle(is_on, on_toggle(!is_on), pal);
 
     row![label_col, sw]
         .spacing(16)
@@ -271,7 +337,7 @@ fn uniform_btn<'a>(
     .padding([0, 16]);
 
     if primary {
-        b = b.style(theme::coral_button(8.0));
+        b = b.style(theme::accent_button(pal, 8.0));
     } else {
         b = b.style(theme::secondary_button(pal, 8.0));
     }
@@ -301,9 +367,15 @@ fn eye_toggle_btn<'a>(revealed: bool, msg: Message, pal: AppPalette) -> Element<
     .into()
 }
 
-/// Renders the compact top-right account popover menu when clicking the own avatar pill.
+/// Renders the compact top-right account popover menu with smooth fade/slide support.
 #[must_use]
-pub fn view_account_menu<'a>(user: &'a UserProfile, pal: AppPalette) -> Element<'a, Message> {
+pub fn view_account_menu<'a>(
+    user: &'a UserProfile,
+    progress: f32,
+    interactive: bool,
+    pal: AppPalette,
+) -> Element<'a, Message> {
+    let p = clamp01(progress);
     let menu = container(
         column![
             container(
@@ -311,11 +383,21 @@ pub fn view_account_menu<'a>(user: &'a UserProfile, pal: AppPalette) -> Element<
                     text(&user.username)
                         .size(13)
                         .font(FONT_UI_SEMIBOLD)
-                        .color(pal.text_primary),
+                        .color(Color::from_rgba(
+                            pal.text_primary.r,
+                            pal.text_primary.g,
+                            pal.text_primary.b,
+                            p,
+                        )),
                     text(format!("ID {}", user.id))
                         .size(10.5)
                         .font(FONT_MONO)
-                        .color(pal.text_muted),
+                        .color(Color::from_rgba(
+                            pal.text_muted.r,
+                            pal.text_muted.g,
+                            pal.text_muted.b,
+                            p,
+                        )),
                 ]
                 .spacing(2),
             )
@@ -331,23 +413,351 @@ pub fn view_account_menu<'a>(user: &'a UserProfile, pal: AppPalette) -> Element<
         .width(Length::Fixed(192.0)),
     )
     .padding(6)
-    .style(move |_| theme::modal_card(pal));
+    .style(move |_| {
+        let mut s = theme::modal_card(pal);
+        if let Some(iced::Background::Color(mut bg)) = s.background {
+            bg.a *= p;
+            s.background = Some(bg.into());
+        }
+        s.border.color.a *= p;
+        s.shadow.color.a *= p;
+        s
+    });
 
-    mouse_area(
-        container(opaque(menu))
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .align_x(iced::alignment::Horizontal::Right)
-            .align_y(iced::alignment::Vertical::Top)
-            .padding(Padding {
-                top: 48.0,
-                right: 132.0,
-                bottom: 0.0,
-                left: 0.0,
-            }),
+    let body: Element<'a, Message> = if interactive { opaque(menu) } else { menu.into() };
+    let slide_top = 48.0 - 8.0 * (1.0 - p);
+    let positioned = container(body)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(iced::alignment::Horizontal::Right)
+        .align_y(iced::alignment::Vertical::Top)
+        .padding(Padding {
+            top: slide_top,
+            right: 132.0,
+            bottom: 0.0,
+            left: 0.0,
+        });
+
+    if interactive {
+        mouse_area(positioned)
+            .on_press(Message::CloseAccountMenu)
+            .into()
+    } else {
+        positioned.into()
+    }
+}
+
+/// Renders the compact frosted Equalizer popover anchored above the dock's EQ button.
+#[must_use]
+pub fn view_eq_popover<'a>(v: EqPopoverView, pal: AppPalette) -> Element<'a, Message> {
+    let p = clamp01(v.progress);
+    let accent_mid = pal.accent_gradient.sample(0.5);
+    let is_custom = v.preset == EqPreset::Custom;
+    let is_flat = v.preset == EqPreset::Flat
+        && v.bands_db.iter().all(|g| g.abs() <= 0.05);
+
+    let reset_btn = button(
+        container(
+            text("Reset")
+                .size(10.5)
+                .font(FONT_UI_MEDIUM)
+                .color(if is_flat {
+                    Color::from_rgba(pal.text_muted.r, pal.text_muted.g, pal.text_muted.b, p)
+                } else {
+                    Color::from_rgba(
+                        pal.text_secondary.r,
+                        pal.text_secondary.g,
+                        pal.text_secondary.b,
+                        p,
+                    )
+                }),
+        )
+        .height(Length::Fixed(24.0))
+        .center_y(Length::Fixed(24.0)),
     )
-    .on_press(Message::CloseAccountMenu)
-    .into()
+    .padding([0, 9])
+    .height(Length::Fixed(24.0))
+    .on_press_maybe((v.interactive && !is_flat).then_some(Message::EqResetFlat))
+    .style(theme::ghost_button(pal, 6.0));
+
+    let header = row![
+        icons::equalizer(
+            14.5,
+            Color::from_rgba(
+                if v.enabled { accent_mid.r } else { pal.text_secondary.r },
+                if v.enabled { accent_mid.g } else { pal.text_secondary.g },
+                if v.enabled { accent_mid.b } else { pal.text_secondary.b },
+                p,
+            ),
+        )
+        .opacity(p),
+        text("Equalizer")
+            .size(13.0)
+            .font(FONT_UI_BOLD)
+            .color(Color::from_rgba(
+                pal.text_primary.r,
+                pal.text_primary.g,
+                pal.text_primary.b,
+                p,
+            )),
+        space::horizontal(),
+        reset_btn,
+        pill_toggle_at(
+            v.enabled,
+            v.enabled_thumb,
+            Message::EqEnabledChanged(!v.enabled),
+            pal,
+        ),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+
+    let mut preset_pills: Vec<Element<'a, Message>> = EqPreset::BUILTIN
+        .iter()
+        .copied()
+        .map(|preset| {
+            let selected = v.preset == preset;
+            button(
+                text(preset.label())
+                    .size(10.0)
+                    .font(FONT_UI_MEDIUM)
+                    .color(if selected {
+                        Color::from_rgba(
+                            pal.text_primary.r,
+                            pal.text_primary.g,
+                            pal.text_primary.b,
+                            p,
+                        )
+                    } else {
+                        Color::from_rgba(
+                            pal.text_secondary.r,
+                            pal.text_secondary.g,
+                            pal.text_secondary.b,
+                            p,
+                        )
+                    })
+                    .wrapping(text::Wrapping::None),
+            )
+            .padding([5, 9])
+            .on_press_maybe(v.interactive.then_some(Message::EqPresetSelected(preset)))
+            .style(move |_, status| {
+                let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+                let bg = if selected {
+                    Color::from_rgba(pal.accent_soft.r, pal.accent_soft.g, pal.accent_soft.b, pal.accent_soft.a * p)
+                } else if hovered {
+                    Color::from_rgba(pal.surface_hover.r, pal.surface_hover.g, pal.surface_hover.b, pal.surface_hover.a * p)
+                } else {
+                    Color::from_rgba(pal.segment_track.r, pal.segment_track.g, pal.segment_track.b, pal.segment_track.a * p)
+                };
+                let bd = if selected {
+                    Color::from_rgba(accent_mid.r, accent_mid.g, accent_mid.b, 0.72 * p)
+                } else if hovered {
+                    Color::from_rgba(pal.border_strong.r, pal.border_strong.g, pal.border_strong.b, pal.border_strong.a * p)
+                } else {
+                    Color::from_rgba(pal.modal_border.r, pal.modal_border.g, pal.modal_border.b, pal.modal_border.a * p)
+                };
+                button::Style {
+                    background: Some(bg.into()),
+                    border: Border {
+                        color: bd,
+                        width: 1.0,
+                        radius: 7.0.into(),
+                    },
+                    text_color: pal.text_primary,
+                    ..Default::default()
+                }
+            })
+            .into()
+        })
+        .collect();
+
+    if is_custom {
+        preset_pills.push(
+            container(
+                text("Custom")
+                    .size(10.0)
+                    .font(FONT_UI_MEDIUM)
+                    .color(Color::from_rgba(
+                        pal.accent_text.r,
+                        pal.accent_text.g,
+                        pal.accent_text.b,
+                        p,
+                    )),
+            )
+            .padding([5, 9])
+            .style(move |_| container::Style {
+                background: Some(
+                    Color::from_rgba(
+                        pal.accent_soft.r,
+                        pal.accent_soft.g,
+                        pal.accent_soft.b,
+                        pal.accent_soft.a * p,
+                    )
+                    .into(),
+                ),
+                border: Border {
+                    color: Color::from_rgba(accent_mid.r, accent_mid.g, accent_mid.b, 0.72 * p),
+                    width: 1.0,
+                    radius: 7.0.into(),
+                },
+                ..Default::default()
+            })
+            .into(),
+        );
+    }
+
+    let mut sliders_col = column![].spacing(8);
+    for (idx, freq_label) in EQ_BAND_LABELS.iter().enumerate() {
+        let db = v.bands_db[idx].clamp(EQ_MIN_DB, EQ_MAX_DB);
+        let sign = if db > 0.05 { "+" } else { "" };
+        let label_alpha = if v.enabled { 0.92 * p } else { 0.45 * p };
+        sliders_col = sliders_col.push(
+            row![
+                text(*freq_label)
+                    .size(10.5)
+                    .font(FONT_MONO)
+                    .color(Color::from_rgba(
+                        pal.text_secondary.r,
+                        pal.text_secondary.g,
+                        pal.text_secondary.b,
+                        label_alpha,
+                    ))
+                    .width(Length::Fixed(48.0)),
+                slider(EQ_MIN_DB..=EQ_MAX_DB, db, move |val| Message::EqBandChanged {
+                    band: idx,
+                    gain_db: val,
+                })
+                .on_release(Message::CommitEqSettings)
+                .step(0.5_f32)
+                .width(Length::Fill)
+                .style(theme::volume_slider_style(pal)),
+                text(format!("{sign}{db:.1} dB"))
+                    .size(10.0)
+                    .font(FONT_MONO)
+                    .color(if v.enabled && db.abs() > 0.05 {
+                        Color::from_rgba(
+                            pal.accent_text.r,
+                            pal.accent_text.g,
+                            pal.accent_text.b,
+                            p,
+                        )
+                    } else {
+                        Color::from_rgba(
+                            pal.text_muted.r,
+                            pal.text_muted.g,
+                            pal.text_muted.b,
+                            label_alpha,
+                        )
+                    })
+                    .width(Length::Fixed(52.0))
+                    .align_x(Alignment::End),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        );
+    }
+
+    let norm_row = row![
+        column![
+            text("Volume normalization")
+                .size(11.5)
+                .font(FONT_UI_MEDIUM)
+                .color(Color::from_rgba(
+                    pal.text_primary.r,
+                    pal.text_primary.g,
+                    pal.text_primary.b,
+                    p,
+                )),
+            text("Smooth RMS leveling & soft limiter")
+                .size(9.5)
+                .color(Color::from_rgba(
+                    pal.text_muted.r,
+                    pal.text_muted.g,
+                    pal.text_muted.b,
+                    p,
+                )),
+        ]
+        .spacing(2)
+        .width(Length::Fill),
+        pill_toggle_at(
+            v.volume_normalization,
+            v.norm_thumb,
+            Message::VolumeNormChanged(!v.volume_normalization),
+            pal,
+        ),
+    ]
+    .spacing(12)
+    .align_y(Alignment::Center);
+
+    let card = container(
+        column![
+            header,
+            iced::widget::Row::with_children(preset_pills)
+                .spacing(5)
+                .wrap(),
+            modal_divider(pal),
+            sliders_col,
+            modal_divider(pal),
+            norm_row,
+        ]
+        .spacing(11)
+        .width(Length::Fixed(336.0)),
+    )
+    .padding(Padding {
+        top: 14.0,
+        right: 16.0,
+        bottom: 14.0,
+        left: 16.0,
+    })
+    .style(move |_| {
+        let mut s = theme::modal_card(pal);
+        if let Some(iced::Background::Color(mut bg)) = s.background {
+            bg.a = (bg.a * 0.94).min(0.96) * p;
+            s.background = Some(bg.into());
+        }
+        s.border = Border {
+            color: Color::from_rgba(
+                accent_mid.r * 0.35 + pal.modal_border.r * 0.65,
+                accent_mid.g * 0.35 + pal.modal_border.g * 0.65,
+                accent_mid.b * 0.35 + pal.modal_border.b * 0.65,
+                0.78 * p,
+            ),
+            width: 1.0,
+            radius: 12.0.into(),
+        };
+        s.shadow = iced::Shadow {
+            color: Color::from_rgba(0.0, 0.0, 0.0, 0.52 * p),
+            offset: iced::Vector::new(0.0, 10.0),
+            blur_radius: 26.0,
+        };
+        s
+    });
+
+    let body: Element<'a, Message> = if v.interactive {
+        opaque(card)
+    } else {
+        card.into()
+    };
+    let bottom_pad = 92.0 - 12.0 * (1.0 - p);
+    let positioned = container(body)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(iced::alignment::Horizontal::Right)
+        .align_y(iced::alignment::Vertical::Bottom)
+        .padding(Padding {
+            top: 0.0,
+            right: 138.0,
+            bottom: bottom_pad,
+            left: 0.0,
+        });
+
+    if v.interactive {
+        mouse_area(positioned)
+            .on_press(Message::CloseEqPopover)
+            .into()
+    } else {
+        positioned.into()
+    }
 }
 
 fn menu_action_btn<'a>(label: &'static str, msg: Message, pal: AppPalette) -> Element<'a, Message> {
@@ -375,13 +785,15 @@ pub fn view_modal<'a>(
     edit_profile: EditProfileModalView<'a>,
     artwork: &'a ArtworkStore,
     enter_progress: f32,
+    interactive: bool,
     pal: AppPalette,
 ) -> Element<'a, Message> {
     let allow_close = match modal {
-        ActiveModal::Settings => !settings.saving,
+        ActiveModal::Settings => !settings.saving && !settings.update_installing,
         ActiveModal::SignIn => !sign_in.busy,
         ActiveModal::EditProfile => !edit_profile.saving,
         ActiveModal::AddToPlaylist(_) => !add_playlist.busy,
+        ActiveModal::Hotkeys => true,
     };
 
     let card = match modal {
@@ -389,8 +801,104 @@ pub fn view_modal<'a>(
         ActiveModal::Settings => settings_card(settings, pal),
         ActiveModal::AddToPlaylist(_) => add_to_playlist_card(add_playlist, artwork, pal),
         ActiveModal::EditProfile => edit_profile_card(edit_profile, artwork, pal),
+        ActiveModal::Hotkeys => hotkeys_card(settings.global_hotkeys_enabled, pal),
     };
-    modal_backdrop(card, pal, enter_progress, allow_close)
+    modal_backdrop(card, pal, enter_progress, allow_close, interactive)
+}
+
+fn hotkeys_card<'a>(global_enabled: bool, pal: AppPalette) -> Element<'a, Message> {
+    let key_row = |keys: &'static str, desc: &'static str| {
+        row![
+            text(desc)
+                .size(11.5)
+                .color(pal.text_primary)
+                .width(Length::Fill),
+            container(
+                text(keys)
+                    .size(10.5)
+                    .font(FONT_MONO)
+                    .color(pal.accent_text),
+            )
+            .padding([3, 8])
+            .style(move |_| theme::pill_surface(pal, pal.modal_border, pal.segment_track)),
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center)
+    };
+
+    let in_app = column![
+        section_eyebrow("IN-APP SHORTCUTS", pal),
+        key_row("Space", "Play / Pause"),
+        key_row("← / →", "Seek -5s / +5s"),
+        key_row("↑ / ↓", "Volume up / down"),
+        key_row("Ctrl + K", "Focus search bar"),
+        key_row("Ctrl + ,", "Open Settings"),
+        key_row("Ctrl + M", "Toggle Compact Mini-Player"),
+        key_row("Q", "Toggle Queue & History drawer"),
+        key_row("E", "Toggle Equalizer (EQ) popover"),
+        key_row("Alt + ← / →", "Navigate Back / Forward"),
+        key_row("?", "Show this shortcuts cheatsheet"),
+        key_row("Esc", "Close modal, menu, or drawer"),
+    ]
+    .spacing(8);
+
+    let global_status = if global_enabled {
+        "Enabled (works unfocused / in tray)"
+    } else {
+        "Disabled — enable in Settings → Integrations"
+    };
+    let global_sec = column![
+        row![
+            section_eyebrow("GLOBAL HOTKEYS (WINDOWS)", pal),
+            space::horizontal(),
+            text(global_status)
+                .size(10.0)
+                .color(if global_enabled { STATUS_OK } else { pal.text_muted }),
+        ]
+        .align_y(Alignment::Center),
+        key_row("Ctrl + Alt + Space", "Play / Pause"),
+        key_row("Ctrl + Alt + →", "Next track"),
+        key_row("Ctrl + Alt + ←", "Previous track"),
+        key_row("Ctrl + Alt + L", "Like / Unlike active track"),
+    ]
+    .spacing(8);
+
+    let body = column![in_app, modal_divider(pal), global_sec]
+        .spacing(14)
+        .padding(Padding {
+            top: 16.0,
+            right: 22.0,
+            bottom: 18.0,
+            left: 22.0,
+        });
+
+    let footer = container(
+        row![
+            space::horizontal(),
+            uniform_btn("Done", true, true, Message::CloseModal, pal),
+        ]
+        .spacing(8),
+    )
+    .padding(Padding {
+        top: 12.0,
+        right: 22.0,
+        bottom: 16.0,
+        left: 22.0,
+    })
+    .width(Length::Fill);
+
+    container(
+        column![
+            modal_header("Keyboard Shortcuts", true, pal),
+            modal_divider(pal),
+            body,
+            modal_divider(pal),
+            footer,
+        ]
+        .width(Length::Fixed(488.0)),
+    )
+    .style(move |_| theme::modal_card(pal))
+    .into()
 }
 
 fn sign_in_card<'a>(v: SignInModalView<'a>, pal: AppPalette) -> Element<'a, Message> {
@@ -515,14 +1023,14 @@ fn sign_in_card<'a>(v: SignInModalView<'a>, pal: AppPalette) -> Element<'a, Mess
 
 fn step_line<'a>(num: &'static str, body: &'static str, pal: AppPalette) -> Element<'a, Message> {
     row![
-        container(text(num).size(10.5).font(FONT_MONO).color(pal.accent))
+        container(text(num).size(10.5).font(FONT_MONO).color(pal.accent_text))
             .width(Length::Fixed(20.0))
             .height(Length::Fixed(20.0))
             .center_x(Length::Fixed(20.0))
             .center_y(Length::Fixed(20.0))
             .style(move |_| theme::pill_surface(
                 pal,
-                Color::from_rgba(250.0 / 255.0, 36.0 / 255.0, 60.0 / 255.0, 0.28),
+                pal.accent_gradient.soft_wash(0.30),
                 pal.accent_soft,
             )),
         text(body).size(12.5).color(pal.text_secondary),
@@ -532,7 +1040,254 @@ fn step_line<'a>(num: &'static str, body: &'static str, pal: AppPalette) -> Elem
     .into()
 }
 
+fn matches_settings_filter(query_lc: &str, haystack: &str) -> bool {
+    if query_lc.is_empty() {
+        return true;
+    }
+    query_lc
+        .split_whitespace()
+        .all(|tok| haystack.to_ascii_lowercase().contains(tok))
+}
+
+fn accent_preset_pill<'a>(
+    preset: AccentPreset,
+    selected: bool,
+    pal: AppPalette,
+) -> Element<'a, Message> {
+    let preview_grad = if preset == AccentPreset::AdaptiveCoverGlow {
+        pal.accent_gradient
+    } else {
+        AccentGradient::from_preset(preset)
+    };
+    let swatch = container(space::horizontal().width(Length::Fixed(14.0)))
+        .width(Length::Fixed(14.0))
+        .height(Length::Fixed(14.0))
+        .style(move |_| container::Style {
+            background: Some(preview_grad.linear_diagonal().into()),
+            border: Border {
+                color: Color::from_rgba(1.0, 1.0, 1.0, 0.25),
+                width: 1.0,
+                radius: 4.0.into(),
+            },
+            ..Default::default()
+        });
+
+    button(
+        row![
+            swatch,
+            text(preset.label())
+                .size(10.5)
+                .font(FONT_UI_MEDIUM)
+                .color(if selected {
+                    pal.text_primary
+                } else {
+                    pal.text_secondary
+                })
+                .wrapping(text::Wrapping::None),
+        ]
+        .spacing(7)
+        .align_y(Alignment::Center),
+    )
+    .padding([6, 10])
+    .on_press(Message::DraftAccentPresetChanged(preset))
+    .style(move |_, status| {
+        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        button::Style {
+            background: Some(
+                if selected {
+                    pal.accent_soft
+                } else if hovered {
+                    pal.surface_hover
+                } else {
+                    pal.segment_track
+                }
+                .into(),
+            ),
+            border: Border {
+                color: if selected {
+                    pal.accent_gradient.solid()
+                } else if hovered {
+                    pal.border_strong
+                } else {
+                    pal.modal_border
+                },
+                width: 1.0,
+                radius: 8.0.into(),
+            },
+            text_color: pal.text_primary,
+            ..Default::default()
+        }
+    })
+    .into()
+}
+
+fn option_choice_pill<'a>(
+    label: &'static str,
+    selected: bool,
+    msg: Message,
+    pal: AppPalette,
+) -> Element<'a, Message> {
+    button(
+        text(label)
+            .size(10.5)
+            .font(FONT_UI_MEDIUM)
+            .color(if selected {
+                pal.text_primary
+            } else {
+                pal.text_secondary
+            })
+            .wrapping(text::Wrapping::None),
+    )
+    .padding([6, 11])
+    .on_press(msg)
+    .style(move |_, status| {
+        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        button::Style {
+            background: Some(
+                if selected {
+                    pal.accent_soft
+                } else if hovered {
+                    pal.surface_hover
+                } else {
+                    pal.segment_track
+                }
+                .into(),
+            ),
+            border: Border {
+                color: if selected {
+                    pal.accent_gradient.solid()
+                } else if hovered {
+                    pal.border_strong
+                } else {
+                    pal.modal_border
+                },
+                width: 1.0,
+                radius: 8.0.into(),
+            },
+            text_color: pal.text_primary,
+            ..Default::default()
+        }
+    })
+    .into()
+}
+
+fn slider_setting_row<'a>(
+    label: &'static str,
+    value_label: String,
+    control: Element<'a, Message>,
+    pal: AppPalette,
+) -> Element<'a, Message> {
+    column![
+        row![
+            text(label)
+                .size(11.5)
+                .font(FONT_UI_MEDIUM)
+                .color(pal.text_primary),
+            space::horizontal(),
+            text(value_label)
+                .size(10.5)
+                .font(FONT_MONO)
+                .color(pal.text_secondary),
+        ]
+        .align_y(Alignment::Center),
+        control,
+    ]
+    .spacing(5)
+    .width(Length::Fill)
+    .into()
+}
+
 fn settings_card<'a>(v: SettingsModalView<'a>, pal: AppPalette) -> Element<'a, Message> {
+    let query_lc = v.search_query.trim().to_ascii_lowercase();
+    let show_appearance = matches_settings_filter(
+        &query_lc,
+        "appearance audio theme dark gray amoled accent gradient palette coral flame solar lime neon iris warmth adaptive cover glow custom background wallpaper image gif webp dim scrim blur panel opacity ambient glow snow falling visualizer bars spectrum pcm output device speaker",
+    );
+    let show_theme_row = matches_settings_filter(
+        &query_lc,
+        "appearance theme surface dark gray amoled",
+    );
+    let show_accent_row = matches_settings_filter(
+        &query_lc,
+        "appearance accent color gradient palette media kit coral red soundcloud flame solar pulse acid lime neon bloom electric iris studio warmth adaptive cover glow",
+    );
+    let show_ambient_glow_row = matches_settings_filter(
+        &query_lc,
+        "appearance ambient glow tint canvas backdrop amoled intensity",
+    );
+    let show_custom_bg_row = matches_settings_filter(
+        &query_lc,
+        "appearance custom background wallpaper image png jpg jpeg webp gif animated dim scrim blur panel opacity glass auto match accent",
+    );
+    let show_snow_row = matches_settings_filter(
+        &query_lc,
+        "appearance effects snow falling overlay light heavy winter",
+    );
+    let show_visualizer_row = matches_settings_filter(
+        &query_lc,
+        "appearance audio effects visualizer pcm spectrum minimal bars player glow reactive",
+    );
+    let show_device_row = matches_settings_filter(
+        &query_lc,
+        "audio output device speaker headphone sound",
+    );
+    let show_storage = matches_settings_filter(
+        &query_lc,
+        "storage cache disk artwork waveform theme assets clear size space",
+    );
+    let show_network = matches_settings_filter(
+        &query_lc,
+        "network proxy socks5 socks4 http https protocol test connection route traffic",
+    );
+    let show_playback = matches_settings_filter(
+        &query_lc,
+        "playback eq equalizer 5-band biquad bass boost vocal electronic late night flat volume normalization limiter gain yt-dlp ytdlp fallback widevine drm alt youtube download update",
+    );
+    let show_eq_row = matches_settings_filter(
+        &query_lc,
+        "playback eq equalizer 5-band biquad bass boost vocal electronic late night flat 60hz 230hz 910hz 3.6khz 14khz",
+    );
+    let show_norm_row = matches_settings_filter(
+        &query_lc,
+        "playback volume normalization loudness limiter gain auto level",
+    );
+    let show_ytdlp_row = matches_settings_filter(
+        &query_lc,
+        "playback yt-dlp ytdlp fallback widevine drm alt youtube download update",
+    );
+    let show_integrations = matches_settings_filter(
+        &query_lc,
+        "integrations window discord rich presence rpc minimize tray close background global hotkeys shortcuts keyboard media keys",
+    );
+    let show_discord_row = matches_settings_filter(
+        &query_lc,
+        "integrations discord rich presence rpc status",
+    );
+    let show_tray_row = matches_settings_filter(
+        &query_lc,
+        "integrations window minimize tray close background",
+    );
+    let show_hotkeys_row = matches_settings_filter(
+        &query_lc,
+        "integrations global hotkeys shortcuts keyboard media keys ctrl alt",
+    );
+    let show_updates = matches_settings_filter(
+        &query_lc,
+        "software updates version check github release update now sha256 self update install",
+    );
+    let show_account = matches_settings_filter(
+        &query_lc,
+        "account sign in out reconnect token advanced datadome cookie 403",
+    );
+    let show_account_row = matches_settings_filter(
+        &query_lc,
+        "account sign in out reconnect token",
+    );
+    let show_datadome_row = matches_settings_filter(
+        &query_lc,
+        "account advanced datadome cookie 403",
+    );
+
     let theme_segment = container(
         container(
             Stack::new()
@@ -571,7 +1326,7 @@ fn settings_card<'a>(v: SettingsModalView<'a>, pal: AppPalette) -> Element<'a, M
     .style(move |_| theme::segment_track_style(pal));
 
     let theme_row = row![
-        text("Theme")
+        text("Surface")
             .size(11.5)
             .font(FONT_UI_MEDIUM)
             .color(pal.text_primary),
@@ -580,6 +1335,30 @@ fn settings_card<'a>(v: SettingsModalView<'a>, pal: AppPalette) -> Element<'a, M
     ]
     .spacing(16)
     .align_y(Alignment::Center);
+
+    let preset_pills: Vec<Element<'a, Message>> = AccentPreset::ALL
+        .iter()
+        .copied()
+        .map(|preset| accent_preset_pill(preset, v.accent_preset == preset, pal))
+        .collect();
+    let accent_section = column![
+        row![
+            text("Accent palette")
+                .size(11.5)
+                .font(FONT_UI_MEDIUM)
+                .color(pal.text_primary),
+            space::horizontal(),
+            text(v.accent_preset.label())
+                .size(10.5)
+                .font(FONT_MONO)
+                .color(pal.accent_text),
+        ]
+        .align_y(Alignment::Center),
+        iced::widget::Row::with_children(preset_pills)
+            .spacing(6)
+            .wrap(),
+    ]
+    .spacing(8);
 
     let mut device_options = vec!["System default".to_string()];
     device_options.extend(v.audio_devices.iter().cloned());
@@ -688,76 +1467,723 @@ fn settings_card<'a>(v: SettingsModalView<'a>, pal: AppPalette) -> Element<'a, M
     .spacing(8)
     .align_y(Alignment::Center);
 
-    let mut content = column![
-        section_eyebrow("APPEARANCE & AUDIO", pal),
-        theme_row,
-        device_row,
-        space::vertical().height(Length::Fixed(4.0)),
-        modal_divider(pal),
-        space::vertical().height(Length::Fixed(4.0)),
-        section_eyebrow("NETWORK & PROXY", pal),
-        switch_row(
+    let mut content = column![].spacing(14).padding(Padding {
+        top: 16.0,
+        right: 24.0,
+        bottom: 20.0,
+        left: 24.0,
+    });
+    let mut section_count = 0usize;
+
+    let push_section_sep = |col: iced::widget::Column<'a, Message>, count: &mut usize| {
+        let next = if *count > 0 {
+            col.push(space::vertical().height(Length::Fixed(4.0)))
+                .push(modal_divider(pal))
+                .push(space::vertical().height(Length::Fixed(4.0)))
+        } else {
+            col
+        };
+        *count += 1;
+        next
+    };
+
+    if show_appearance {
+        content = push_section_sep(content, &mut section_count);
+        content = content.push(section_eyebrow("APPEARANCE & AUDIO", pal));
+        if show_theme_row || query_lc.is_empty() {
+            content = content.push(theme_row);
+        }
+        if show_accent_row || query_lc.is_empty() {
+            content = content.push(accent_section);
+        }
+        if show_ambient_glow_row || query_lc.is_empty() {
+            let glow_pct = (v.ambient_glow_intensity.clamp(0.0, 1.0) * 100.0).round() as u32;
+            let glow_label = if glow_pct == 0 {
+                if v.theme == ThemeMode::Amoled {
+                    "Off (pure #000000)".to_string()
+                } else {
+                    "Off".to_string()
+                }
+            } else {
+                format!("{glow_pct}%")
+            };
+            content = content.push(slider_setting_row(
+                "Ambient background glow",
+                glow_label,
+                slider(
+                    0.0..=1.0,
+                    v.ambient_glow_intensity.clamp(0.0, 1.0),
+                    Message::DraftAmbientGlowChanged,
+                )
+                .step(0.01_f32)
+                .width(Length::Fill)
+                .style(theme::volume_slider_style(pal))
+                .into(),
+                pal,
+            ));
+        }
+        if show_custom_bg_row || query_lc.is_empty() {
+            let bg_name = v
+                .custom_bg_path
+                .and_then(|p| std::path::Path::new(p).file_name())
+                .and_then(|n| n.to_str())
+                .map(|n| truncate_ellipsis(n, 28));
+            let bg_subtitle = if v.bg_loading {
+                "Decoding & preparing background…".to_string()
+            } else if let Some(name) = bg_name {
+                format!("Active: {name}")
+            } else {
+                "PNG, JPG, WebP, or animated GIF/WebP (no MP4)".to_string()
+            };
+            let mut bg_controls = column![
+                row![
+                    column![
+                        text("Custom background")
+                            .size(11.5)
+                            .font(FONT_UI_MEDIUM)
+                            .color(pal.text_primary),
+                        text(bg_subtitle)
+                            .size(10.0)
+                            .color(if v.custom_bg_path.is_some() {
+                                pal.accent_text
+                            } else {
+                                pal.text_muted
+                            }),
+                    ]
+                    .spacing(3)
+                    .width(Length::Fill),
+                    uniform_btn(
+                        if v.bg_loading { "Loading…" } else { "Choose…" },
+                        false,
+                        !v.bg_loading && !v.saving,
+                        Message::PickCustomBackground,
+                        pal,
+                    ),
+                    uniform_btn(
+                        "Remove",
+                        false,
+                        v.custom_bg_path.is_some() && !v.bg_loading && !v.saving,
+                        Message::RemoveCustomBackground,
+                        pal,
+                    ),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            ]
+            .spacing(10);
+
+            if let Some(note) = v.bg_status_note {
+                bg_controls = bg_controls.push(
+                    text(note)
+                        .size(10.0)
+                        .color(STATUS_WARN),
+                );
+            }
+
+            if v.custom_bg_path.is_some() {
+                let dim_pct = (v.bg_dim.clamp(0.0, 0.90) * 100.0).round() as u32;
+                bg_controls = bg_controls.push(slider_setting_row(
+                    "Background dim / scrim",
+                    format!("{dim_pct}%"),
+                    slider(0.0..=0.90, v.bg_dim.clamp(0.0, 0.90), Message::DraftBgDimChanged)
+                        .step(0.01_f32)
+                        .width(Length::Fill)
+                        .style(theme::volume_slider_style(pal))
+                        .into(),
+                    pal,
+                ));
+
+                bg_controls = bg_controls.push(slider_setting_row(
+                    "Background blur",
+                    format!("{} px", v.bg_blur.min(24)),
+                    slider(0..=24_u8, v.bg_blur.min(24), Message::DraftBgBlurChanged)
+                        .on_release(Message::CommitDraftBgBlur)
+                        .step(1_u8)
+                        .width(Length::Fill)
+                        .style(theme::volume_slider_style(pal))
+                        .into(),
+                    pal,
+                ));
+
+                let op_pct = (v.panel_opacity.clamp(0.35, 1.0) * 100.0).round() as u32;
+                bg_controls = bg_controls.push(slider_setting_row(
+                    "Panel opacity",
+                    format!("{op_pct}%"),
+                    slider(
+                        0.35..=1.0,
+                        v.panel_opacity.clamp(0.35, 1.0),
+                        Message::DraftPanelOpacityChanged,
+                    )
+                    .step(0.01_f32)
+                    .width(Length::Fill)
+                    .style(theme::volume_slider_style(pal))
+                    .into(),
+                    pal,
+                ));
+
+                bg_controls = bg_controls.push(switch_row(
+                    "Auto-match accent from background",
+                    Some("Derives the 2-color gradient directly from your background image"),
+                    v.bg_auto_accent,
+                    Message::DraftBgAutoAccentChanged,
+                    pal,
+                ));
+            }
+
+            content = content.push(
+                container(bg_controls)
+                    .padding([10, 12])
+                    .width(Length::Fill)
+                    .style(move |_| container::Style {
+                        background: Some(pal.segment_track.into()),
+                        border: Border {
+                            color: pal.modal_border,
+                            width: 1.0,
+                            radius: 9.0.into(),
+                        },
+                        ..Default::default()
+                    }),
+            );
+        }
+        if show_snow_row || query_lc.is_empty() {
+            let snow_pills: Vec<Element<'a, Message>> = SnowMode::ALL
+                .iter()
+                .copied()
+                .map(|m| {
+                    option_choice_pill(
+                        m.label(),
+                        v.snow_mode == m,
+                        Message::DraftSnowModeChanged(m),
+                        pal,
+                    )
+                })
+                .collect();
+            content = content.push(
+                row![
+                    text("Snow effect")
+                        .size(11.5)
+                        .font(FONT_UI_MEDIUM)
+                        .color(pal.text_primary),
+                    space::horizontal(),
+                    iced::widget::Row::with_children(snow_pills).spacing(6),
+                ]
+                .spacing(12)
+                .align_y(Alignment::Center),
+            );
+        }
+        if show_visualizer_row || query_lc.is_empty() {
+            let viz_pills: Vec<Element<'a, Message>> = VisualizerMode::ALL
+                .iter()
+                .copied()
+                .map(|m| {
+                    option_choice_pill(
+                        m.label(),
+                        v.visualizer_mode == m,
+                        Message::DraftVisualizerModeChanged(m),
+                        pal,
+                    )
+                })
+                .collect();
+            content = content.push(
+                row![
+                    text("Audio visualizer")
+                        .size(11.5)
+                        .font(FONT_UI_MEDIUM)
+                        .color(pal.text_primary),
+                    space::horizontal(),
+                    iced::widget::Row::with_children(viz_pills).spacing(6),
+                ]
+                .spacing(12)
+                .align_y(Alignment::Center),
+            );
+        }
+        if show_device_row || query_lc.is_empty() {
+            content = content.push(device_row);
+        }
+    }
+
+    if show_storage {
+        content = push_section_sep(content, &mut section_count);
+        content = content.push(section_eyebrow("STORAGE & CACHE", pal));
+        let (cache_summary, cache_detail, can_clear) = match v.cache_usage {
+            Some(u) => {
+                let mut parts = vec![
+                    format!("Artwork {}", format_bytes(u.images_bytes)),
+                    format!("Waveforms {}", format_bytes(u.waveforms_bytes)),
+                ];
+                if u.theme_assets_bytes > 0 {
+                    parts.push(format!("Themes {}", format_bytes(u.theme_assets_bytes)));
+                }
+                (
+                    format!("{} ({} files)", format_bytes(u.total_bytes()), u.file_count),
+                    parts.join(" · "),
+                    u.total_bytes() > 0 && !v.cache_clearing && !v.saving,
+                )
+            }
+            None => (
+                "Calculating…".to_string(),
+                "Scanning artwork, waveforms, and theme assets".to_string(),
+                false,
+            ),
+        };
+        content = content.push(
+            row![
+                column![
+                    text(cache_summary)
+                        .size(11.5)
+                        .font(FONT_MONO)
+                        .color(pal.text_primary),
+                    text(cache_detail)
+                        .size(10.0)
+                        .color(pal.text_muted),
+                ]
+                .spacing(3)
+                .width(Length::Fill),
+                uniform_btn(
+                    if v.cache_clearing {
+                        "Clearing…"
+                    } else {
+                        "Clear Cache"
+                    },
+                    false,
+                    can_clear,
+                    Message::ClearMediaCache,
+                    pal,
+                ),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center),
+        );
+    }
+
+    if show_network {
+        content = push_section_sep(content, &mut section_count);
+        content = content.push(section_eyebrow("NETWORK & PROXY", pal));
+        content = content.push(switch_row(
             "Route traffic through proxy",
             Some("Applies to API calls, streams, and artwork"),
             v.proxy_enabled,
             Message::DraftProxyEnabledChanged,
             pal,
-        ),
-        row![
-            text("Protocol")
-                .size(11.5)
-                .color(pal.text_secondary),
-            space::horizontal(),
-            protocol_segment,
-        ]
-        .spacing(16)
-        .align_y(Alignment::Center),
-        proxy_input_row,
-    ]
-    .spacing(14)
-    .padding(Padding {
-        top: 18.0,
-        right: 24.0,
-        bottom: 20.0,
-        left: 24.0,
-    });
-
-    if let Some(res) = v.proxy_test_result {
-        let color = if res.success { STATUS_OK } else { STATUS_ERR };
-        let header_line = if res.success {
-            format!(
-                "Proxy connected · {} {}",
-                res.exit_ip.as_deref().unwrap_or("unknown"),
-                res.country.as_deref().unwrap_or("")
-            )
-        } else {
-            format!(
-                "Proxy failed · {}",
-                res.error.as_deref().unwrap_or("check proxy URL")
-            )
-        };
+        ));
         content = content.push(
-            container(
-                column![
-                    text(header_line)
-                        .size(12)
-                        .font(FONT_UI_SEMIBOLD)
-                        .color(color),
-                    text(format!("IP: {}  ·  API: {}", res.step1_ip_status, res.step2_resolve_status))
+            row![
+                text("Protocol")
+                    .size(11.5)
+                    .color(pal.text_secondary),
+                space::horizontal(),
+                protocol_segment,
+            ]
+            .spacing(16)
+            .align_y(Alignment::Center),
+        );
+        content = content.push(proxy_input_row);
+
+        if let Some(res) = v.proxy_test_result {
+            let color = if res.success { STATUS_OK } else { STATUS_ERR };
+            let header_line = if res.success {
+                format!(
+                    "Proxy connected · {} {}",
+                    res.exit_ip.as_deref().unwrap_or("unknown"),
+                    res.country.as_deref().unwrap_or("")
+                )
+            } else {
+                format!(
+                    "Proxy failed · {}",
+                    res.error.as_deref().unwrap_or("check proxy URL")
+                )
+            };
+            content = content.push(
+                container(
+                    column![
+                        text(header_line)
+                            .size(12)
+                            .font(FONT_UI_SEMIBOLD)
+                            .color(color),
+                        text(format!(
+                            "IP: {}  ·  API: {}",
+                            res.step1_ip_status, res.step2_resolve_status
+                        ))
                         .size(11)
                         .font(FONT_MONO)
                         .color(pal.text_secondary),
-                    text(format!("Stream: {}", res.step3_media_status))
-                        .size(11)
+                        text(format!("Stream: {}", res.step3_media_status))
+                            .size(11)
+                            .font(FONT_MONO)
+                            .color(pal.text_muted),
+                    ]
+                    .spacing(3),
+                )
+                .padding([10, 12])
+                .width(Length::Fill)
+                .style(move |_| container::Style {
+                    background: Some(pal.segment_track.into()),
+                    border: Border {
+                        color: pal.modal_border,
+                        width: 1.0,
+                        radius: 8.0.into(),
+                    },
+                    ..Default::default()
+                }),
+            );
+        }
+    }
+
+    if show_playback {
+        content = push_section_sep(content, &mut section_count);
+        content = content.push(section_eyebrow("PLAYBACK & DSP", pal));
+
+        if show_norm_row || show_eq_row || query_lc.is_empty() {
+            let eq_summary = if v.eq_enabled {
+                format!("EQ: On · {}", v.eq_preset.label())
+            } else {
+                "EQ: Bypassed".to_string()
+            };
+            let norm_summary = if v.volume_normalization {
+                "Normalization: On"
+            } else {
+                "Normalization: Off"
+            };
+            let status_color = if v.eq_enabled || v.volume_normalization {
+                pal.accent_text
+            } else {
+                pal.text_secondary
+            };
+            content = content.push(
+                container(
+                    row![
+                        column![
+                            text("Equalizer & volume normalization")
+                                .size(11.5)
+                                .font(FONT_UI_MEDIUM)
+                                .color(pal.text_primary),
+                            text(format!("{eq_summary}  ·  {norm_summary}"))
+                                .size(10.5)
+                                .font(FONT_MONO)
+                                .color(status_color),
+                            text("Adjust live in the player dock popover (shortcut: E)")
+                                .size(10.0)
+                                .color(pal.text_muted),
+                        ]
+                        .spacing(3)
+                        .width(Length::Fill),
+                        uniform_btn(
+                            "Open EQ",
+                            false,
+                            !v.saving,
+                            Message::OpenEqFromSettings,
+                            pal,
+                        ),
+                    ]
+                    .spacing(12)
+                    .align_y(Alignment::Center),
+                )
+                .padding([10, 12])
+                .width(Length::Fill)
+                .style(move |_| container::Style {
+                    background: Some(pal.segment_track.into()),
+                    border: Border {
+                        color: pal.modal_border,
+                        width: 1.0,
+                        radius: 9.0.into(),
+                    },
+                    ..Default::default()
+                }),
+            );
+        }
+
+        if show_ytdlp_row || query_lc.is_empty() {
+            content = content.push(switch_row(
+                "Fallback via yt-dlp for Widevine DRM",
+                Some("Plays matched audio via active proxy (never skips Region/Go+ checks)"),
+                v.ytdlp_fallback_enabled,
+                Message::DraftYtdlpFallbackChanged,
+                pal,
+            ));
+            let (ytdlp_line, ytdlp_color) = if v.ytdlp_status.available {
+                let ver = v.ytdlp_status.version.as_deref().unwrap_or("unknown");
+                let src = v
+                    .ytdlp_status
+                    .source
+                    .map(|s| s.label())
+                    .unwrap_or("local");
+                (format!("yt-dlp {ver} ({src})"), STATUS_OK)
+            } else {
+                ("Not installed".to_string(), pal.text_muted)
+            };
+            let dl_label = if v.ytdlp_downloading {
+                "Downloading…"
+            } else if v.ytdlp_status.available {
+                "Update"
+            } else {
+                "Download"
+            };
+            content = content.push(
+                row![
+                    text(ytdlp_line)
+                        .size(10.5)
                         .font(FONT_MONO)
-                        .color(pal.text_muted),
+                        .color(ytdlp_color),
+                    space::horizontal(),
+                    uniform_btn(
+                        dl_label,
+                        false,
+                        !v.ytdlp_downloading && !v.saving,
+                        Message::DownloadYtdlp,
+                        pal,
+                    ),
                 ]
-                .spacing(3),
+                .spacing(8)
+                .align_y(Alignment::Center),
+            );
+            if v.ytdlp_bot_check_seen {
+                content = content.push(
+                    text("Last attempt blocked by YouTube bot check on active proxy IP")
+                        .size(10.5)
+                        .color(STATUS_WARN),
+                );
+            }
+        }
+    }
+
+    if show_integrations {
+        content = push_section_sep(content, &mut section_count);
+        content = content.push(section_eyebrow("INTEGRATIONS & WINDOW", pal));
+        if show_discord_row || query_lc.is_empty() {
+            content = content.push(switch_row(
+                "Discord Rich Presence",
+                Some("Show active track status in Discord"),
+                v.discord_enabled,
+                Message::DraftDiscordEnabledChanged,
+                pal,
+            ));
+        }
+        if show_tray_row || query_lc.is_empty() {
+            content = content.push(switch_row(
+                "Minimize to tray on close",
+                Some("Keep audio playing in the background"),
+                v.minimize_to_tray,
+                Message::DraftMinimizeToTrayChanged,
+                pal,
+            ));
+        }
+        if show_hotkeys_row || query_lc.is_empty() {
+            content = content.push(switch_row(
+                "Global hotkeys (Windows)",
+                Some("Ctrl+Alt+Space (Play/Pause), Left/Right (Prev/Next), L (Like)"),
+                v.global_hotkeys_enabled,
+                Message::DraftGlobalHotkeysChanged,
+                pal,
+            ));
+            content = content.push(
+                row![
+                    text("Press ? anywhere to view all keyboard shortcuts")
+                        .size(10.5)
+                        .color(pal.text_muted),
+                    space::horizontal(),
+                    uniform_btn(
+                        "Shortcuts (?)",
+                        false,
+                        !v.saving,
+                        Message::OpenHotkeysModal,
+                        pal,
+                    ),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            );
+        }
+    }
+
+    if show_updates {
+        content = push_section_sep(content, &mut section_count);
+        content = content.push(section_eyebrow("SOFTWARE UPDATES", pal));
+        let (upd_status, upd_color) = if v.update_installing {
+            (
+                v.update_status_msg
+                    .unwrap_or("Downloading & verifying SHA-256…")
+                    .to_string(),
+                pal.accent_text,
             )
-            .padding([10, 12])
+        } else if v.update_checking {
+            (format!("v{CURRENT_VERSION} — Checking…"), pal.text_muted)
+        } else if let Some(info) = v.available_update {
+            (
+                format!("v{CURRENT_VERSION} — Update available: v{}", info.version),
+                STATUS_OK,
+            )
+        } else if let Some(err) = v.update_error {
+            (format!("v{CURRENT_VERSION} — {err}"), STATUS_ERR)
+        } else {
+            (format!("v{CURRENT_VERSION} — Up to date"), pal.text_secondary)
+        };
+        let mut upd_row = row![
+            text(upd_status)
+                .size(11.0)
+                .font(FONT_MONO)
+                .color(upd_color),
+            space::horizontal(),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+        if let Some(info) = v.available_update {
+            if info.supports_one_click_update() {
+                upd_row = upd_row.push(uniform_btn(
+                    if v.update_installing {
+                        "Updating…"
+                    } else {
+                        "Update Now"
+                    },
+                    true,
+                    !v.update_installing && !v.saving,
+                    Message::StartSelfUpdate,
+                    pal,
+                ));
+            }
+            upd_row = upd_row.push(uniform_btn(
+                "Open",
+                false,
+                !v.update_installing,
+                Message::OpenExternalUrl(info.html_url.clone()),
+                pal,
+            ));
+        }
+        upd_row = upd_row.push(uniform_btn(
+            if v.update_checking { "Checking…" } else { "Check" },
+            false,
+            !v.update_checking && !v.update_installing,
+            Message::CheckForUpdates,
+            pal,
+        ));
+        content = content.push(upd_row);
+        if let Some(err) = v.update_error
+            && v.available_update.is_some()
+        {
+            content = content.push(text(err).size(10.5).color(STATUS_ERR));
+        }
+    }
+
+    if show_account {
+        content = push_section_sep(content, &mut section_count);
+        content = content.push(section_eyebrow("ACCOUNT", pal));
+
+        if show_account_row || query_lc.is_empty() {
+            let account_row = match v.user {
+                Some(u) => row![
+                    text(format!("Signed in as {}", u.username))
+                        .size(13)
+                        .font(FONT_UI_MEDIUM)
+                        .color(pal.text_primary),
+                    space::horizontal(),
+                    uniform_btn("Reconnect", false, !v.saving, Message::OpenSignIn, pal),
+                    uniform_btn("Sign Out", false, !v.saving, Message::SignOut, pal),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+                None => row![
+                    text("Not signed in")
+                        .size(13)
+                        .color(pal.text_secondary),
+                    space::horizontal(),
+                    uniform_btn("Sign In", false, !v.saving, Message::OpenSignIn, pal),
+                ]
+                .align_y(Alignment::Center),
+            };
+            content = content.push(account_row);
+        }
+
+        if show_datadome_row || query_lc.is_empty() {
+            let adv_toggle = button(
+                row![
+                    if v.advanced_open {
+                        icons::chevron_down(13.0, pal.text_secondary)
+                    } else {
+                        icons::forward(13.0, pal.text_secondary)
+                    },
+                    text("Advanced (DataDome cookie)")
+                        .size(11)
+                        .font(FONT_UI_MEDIUM)
+                        .color(pal.text_secondary),
+                    text(if v.datadome_is_set { "Saved" } else { "Not set" })
+                        .size(10.5)
+                        .font(FONT_MONO)
+                        .color(if v.datadome_is_set {
+                            STATUS_OK
+                        } else {
+                            pal.text_muted
+                        }),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            )
+            .padding([5, 6])
+            .on_press(Message::ToggleAdvancedSettings)
+            .style(theme::ghost_button(pal, 6.0));
+            content = content.push(adv_toggle);
+
+            if v.advanced_open || (!query_lc.is_empty() && show_datadome_row) {
+                content = content.push(
+                    column![
+                        text("Paste a fresh datadome cookie only if likes or comments return HTTP 403 DataDome.")
+                            .size(11.5)
+                            .color(pal.text_muted),
+                        text_input("Leave empty to clear / keep unset", v.datadome_input)
+                            .secure(true)
+                            .font(FONT_MONO)
+                            .size(11.5)
+                            .padding([8, 10])
+                            .on_input(Message::DraftDatadomeChanged)
+                            .style(theme::field_input_style(pal)),
+                    ]
+                    .spacing(6),
+                );
+            }
+        }
+    }
+
+    if section_count == 0 {
+        content = content.push(
+            container(
+                text(format!("No settings match \"{}\".", v.search_query.trim()))
+                    .size(12)
+                    .color(pal.text_muted),
+            )
+            .width(Length::Fill)
+            .padding([20, 0])
+            .center_x(Length::Fill),
+        );
+    }
+
+    if let Some(err) = v.error {
+        content = content.push(text(err).size(12).color(STATUS_ERR));
+    }
+
+    let mut search_bar_row = row![
+        icons::search(13.5, pal.text_muted),
+        text_input("Filter settings (theme, proxy, cache, yt-dlp...)", v.search_query)
+            .size(11.5)
+            .padding([5, 4])
+            .width(Length::Fill)
+            .on_input(Message::SettingsSearchChanged)
+            .style(theme::search_input_style(pal)),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+    if !v.search_query.is_empty() {
+        search_bar_row = search_bar_row.push(
+            button(icons::close(11.5, pal.text_secondary))
+                .padding(4)
+                .on_press(Message::SettingsSearchChanged(String::new()))
+                .style(theme::ghost_button(pal, 5.0)),
+        );
+    }
+
+    let search_strip = container(
+        container(search_bar_row)
+            .padding([2, 10])
             .width(Length::Fill)
             .style(move |_| container::Style {
-                background: Some(pal.segment_track.into()),
+                background: Some(pal.input_bg.into()),
                 border: Border {
                     color: pal.modal_border,
                     width: 1.0,
@@ -765,203 +2191,14 @@ fn settings_card<'a>(v: SettingsModalView<'a>, pal: AppPalette) -> Element<'a, M
                 },
                 ..Default::default()
             }),
-        );
-    }
-
-    content = content.push(space::vertical().height(Length::Fixed(4.0)));
-    content = content.push(modal_divider(pal));
-    content = content.push(space::vertical().height(Length::Fixed(4.0)));
-    content = content.push(section_eyebrow("PLAYBACK", pal));
-    content = content.push(switch_row(
-        "Fallback via yt-dlp for Widevine DRM",
-        Some("Plays matched audio via active proxy (never skips Region/Go+ checks)"),
-        v.ytdlp_fallback_enabled,
-        Message::DraftYtdlpFallbackChanged,
-        pal,
-    ));
-    let (ytdlp_line, ytdlp_color) = if v.ytdlp_status.available {
-        let ver = v.ytdlp_status.version.as_deref().unwrap_or("unknown");
-        let src = v
-            .ytdlp_status
-            .source
-            .map(|s| s.label())
-            .unwrap_or("local");
-        (format!("yt-dlp {ver} ({src})"), STATUS_OK)
-    } else {
-        ("Not installed".to_string(), pal.text_muted)
-    };
-    let dl_label = if v.ytdlp_downloading {
-        "Downloading…"
-    } else if v.ytdlp_status.available {
-        "Update"
-    } else {
-        "Download"
-    };
-    content = content.push(
-        row![
-            text(ytdlp_line)
-                .size(10.5)
-                .font(FONT_MONO)
-                .color(ytdlp_color),
-            space::horizontal(),
-            uniform_btn(
-                dl_label,
-                false,
-                !v.ytdlp_downloading && !v.saving,
-                Message::DownloadYtdlp,
-                pal,
-            ),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center),
-    );
-    if v.ytdlp_bot_check_seen {
-        content = content.push(
-            text("Last attempt blocked by YouTube bot check on active proxy IP")
-                .size(10.5)
-                .color(STATUS_WARN),
-        );
-    }
-
-    content = content.push(space::vertical().height(Length::Fixed(4.0)));
-    content = content.push(modal_divider(pal));
-    content = content.push(space::vertical().height(Length::Fixed(4.0)));
-    content = content.push(section_eyebrow("INTEGRATIONS & WINDOW", pal));
-    content = content.push(switch_row(
-        "Discord Rich Presence",
-        Some("Show active track status in Discord"),
-        v.discord_enabled,
-        Message::DraftDiscordEnabledChanged,
-        pal,
-    ));
-    content = content.push(switch_row(
-        "Minimize to tray on close",
-        Some("Keep audio playing in the background"),
-        v.minimize_to_tray,
-        Message::DraftMinimizeToTrayChanged,
-        pal,
-    ));
-
-    content = content.push(space::vertical().height(Length::Fixed(4.0)));
-    content = content.push(modal_divider(pal));
-    content = content.push(space::vertical().height(Length::Fixed(4.0)));
-    content = content.push(section_eyebrow("SOFTWARE UPDATES", pal));
-    let (upd_status, upd_color) = if v.update_checking {
-        (format!("v{CURRENT_VERSION} — Checking…"), pal.text_muted)
-    } else if let Some(info) = v.available_update {
-        (
-            format!("v{CURRENT_VERSION} — Update available: v{}", info.version),
-            STATUS_OK,
-        )
-    } else if let Some(err) = v.update_error {
-        (format!("v{CURRENT_VERSION} — {err}"), STATUS_ERR)
-    } else {
-        (format!("v{CURRENT_VERSION} — Up to date"), pal.text_secondary)
-    };
-    let mut upd_row = row![
-        text(upd_status)
-            .size(11.0)
-            .font(FONT_MONO)
-            .color(upd_color),
-        space::horizontal(),
-    ]
-    .spacing(8)
-    .align_y(Alignment::Center);
-    if let Some(info) = v.available_update {
-        upd_row = upd_row.push(uniform_btn(
-            "Open",
-            false,
-            true,
-            Message::OpenExternalUrl(info.html_url.clone()),
-            pal,
-        ));
-    }
-    upd_row = upd_row.push(uniform_btn(
-        if v.update_checking { "Checking…" } else { "Check" },
-        false,
-        !v.update_checking,
-        Message::CheckForUpdates,
-        pal,
-    ));
-    content = content.push(upd_row);
-
-    content = content.push(space::vertical().height(Length::Fixed(4.0)));
-    content = content.push(modal_divider(pal));
-    content = content.push(space::vertical().height(Length::Fixed(4.0)));
-    content = content.push(section_eyebrow("ACCOUNT", pal));
-
-    let account_row = match v.user {
-        Some(u) => row![
-            text(format!("Signed in as {}", u.username))
-                .size(13)
-                .font(FONT_UI_MEDIUM)
-                .color(pal.text_primary),
-            space::horizontal(),
-            uniform_btn("Reconnect", false, !v.saving, Message::OpenSignIn, pal),
-            uniform_btn("Sign Out", false, !v.saving, Message::SignOut, pal),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center),
-        None => row![
-            text("Not signed in")
-                .size(13)
-                .color(pal.text_secondary),
-            space::horizontal(),
-            uniform_btn("Sign In", false, !v.saving, Message::OpenSignIn, pal),
-        ]
-        .align_y(Alignment::Center),
-    };
-    content = content.push(account_row);
-
-    let adv_toggle = button(
-        row![
-            if v.advanced_open {
-                icons::chevron_down(13.0, pal.text_secondary)
-            } else {
-                icons::forward(13.0, pal.text_secondary)
-            },
-            text("Advanced (DataDome cookie)")
-                .size(11)
-                .font(FONT_UI_MEDIUM)
-                .color(pal.text_secondary),
-            text(if v.datadome_is_set { "Saved" } else { "Not set" })
-                .size(10.5)
-                .font(FONT_MONO)
-                .color(if v.datadome_is_set {
-                    STATUS_OK
-                } else {
-                    pal.text_muted
-                }),
-        ]
-        .spacing(6)
-        .align_y(Alignment::Center),
     )
-    .padding([5, 6])
-    .on_press(Message::ToggleAdvancedSettings)
-    .style(theme::ghost_button(pal, 6.0));
-    content = content.push(adv_toggle);
-
-    if v.advanced_open {
-        content = content.push(
-            column![
-                text("Paste a fresh datadome cookie only if likes or comments return HTTP 403 DataDome.")
-                    .size(11.5)
-                    .color(pal.text_muted),
-                text_input("Leave empty to clear / keep unset", v.datadome_input)
-                    .secure(true)
-                    .font(FONT_MONO)
-                    .size(11.5)
-                    .padding([8, 10])
-                    .on_input(Message::DraftDatadomeChanged)
-                    .style(theme::field_input_style(pal)),
-            ]
-            .spacing(6),
-        );
-    }
-
-    if let Some(err) = v.error {
-        content = content.push(text(err).size(12).color(STATUS_ERR));
-    }
+    .padding(Padding {
+        top: 10.0,
+        right: 22.0,
+        bottom: 10.0,
+        left: 22.0,
+    })
+    .width(Length::Fill);
 
     let footer = container(
         row![
@@ -989,6 +2226,8 @@ fn settings_card<'a>(v: SettingsModalView<'a>, pal: AppPalette) -> Element<'a, M
         column![
             modal_header("Settings", !v.saving, pal),
             modal_divider(pal),
+            search_strip,
+            modal_divider(pal),
             container(
                 scrollable(content)
                     .direction(scrollable::Direction::Vertical(
@@ -997,7 +2236,7 @@ fn settings_card<'a>(v: SettingsModalView<'a>, pal: AppPalette) -> Element<'a, M
                     .height(Length::Shrink)
                     .style(theme::modal_scrollable(pal)),
             )
-            .max_height(470.0),
+            .max_height(440.0),
             modal_divider(pal),
             footer,
         ]
@@ -1091,13 +2330,18 @@ fn add_to_playlist_card<'a>(
                         .on_submit(Message::SubmitNewPlaylist(v.track_id))
                         .style(theme::field_input_style(pal)),
                     row![
-                        toggler(v.new_public)
-                            .label(if v.new_public { "Public" } else { "Private" })
-                            .size(18.0)
-                            .text_size(12)
-                            .spacing(8)
-                            .on_toggle(Message::NewPlaylistPublicChanged)
-                            .style(theme::switch_style(pal)),
+                        row![
+                            pill_toggle(
+                                v.new_public,
+                                Message::NewPlaylistPublicChanged(!v.new_public),
+                                pal,
+                            ),
+                            text(if v.new_public { "Public" } else { "Private" })
+                                .size(12)
+                                .color(pal.text_primary),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
                         space::horizontal(),
                         uniform_btn(
                             if v.busy { "Creating..." } else { "Create & Add" },

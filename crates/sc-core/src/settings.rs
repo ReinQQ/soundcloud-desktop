@@ -52,6 +52,169 @@ pub enum ThemeMode {
     Amoled,
 }
 
+/// Unified 2-color accent gradient preset or dynamic cover-driven mode.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AccentPreset {
+    /// Signature SoundCloud Desktop coral-red gradient (`#FF375F` -> `#E01E37`).
+    #[default]
+    CoralRed,
+    /// Official SoundCloud Media Kit: Orange (`#FF5500`) -> Red (`#EC2E10`).
+    SoundCloudFlame,
+    /// Official SoundCloud Media Kit: Yellow (`#FFB200`) -> Orange (`#FF5500`).
+    SolarPulse,
+    /// Official SoundCloud Media Kit: Lime (`#DCF400`) -> Yellow (`#FFB200`).
+    AcidLime,
+    /// Official SoundCloud Media Kit: Pink (`#FFA4F3`) -> Lavender (`#B3A2F2`).
+    NeonBloom,
+    /// Official SoundCloud Media Kit: Lavender (`#B3A2F2`) -> Blue (`#4E83DB`).
+    ElectricIris,
+    /// Official SoundCloud Media Kit: Orange (`#FF5500`) -> Beige (`#98826D`).
+    StudioWarmth,
+    /// Dynamic 2-color gradient extracted from the currently playing track's cover artwork.
+    AdaptiveCoverGlow,
+}
+
+impl AccentPreset {
+    /// Ordered list of all selectable accent presets for Settings UI display.
+    pub const ALL: [Self; 8] = [
+        Self::CoralRed,
+        Self::SoundCloudFlame,
+        Self::SolarPulse,
+        Self::AcidLime,
+        Self::NeonBloom,
+        Self::ElectricIris,
+        Self::StudioWarmth,
+        Self::AdaptiveCoverGlow,
+    ];
+
+    /// Returns a concise user-facing display name for this preset.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::CoralRed => "Coral Red",
+            Self::SoundCloudFlame => "SoundCloud Flame",
+            Self::SolarPulse => "Solar Pulse",
+            Self::AcidLime => "Acid Lime",
+            Self::NeonBloom => "Neon Bloom",
+            Self::ElectricIris => "Electric Iris",
+            Self::StudioWarmth => "Studio Warmth",
+            Self::AdaptiveCoverGlow => "Adaptive Cover Glow",
+        }
+    }
+}
+
+/// Falling snow overlay density preset.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SnowMode {
+    /// Disabled (`0 Hz`, zero overlay layers).
+    Off,
+    /// Subtle light snowfall (enabled by default).
+    #[default]
+    Light,
+    /// Dense layered snowfall.
+    Heavy,
+}
+
+impl SnowMode {
+    /// Ordered list of selectable snow presets.
+    pub const ALL: [Self; 3] = [Self::Off, Self::Light, Self::Heavy];
+
+    /// Concise display label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Light => "Light",
+            Self::Heavy => "Heavy",
+        }
+    }
+}
+
+/// Live PCM audio visualizer rendering style.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum VisualizerMode {
+    /// Visualizer disabled (`0 Hz` when no other animation is active).
+    Off,
+    /// Reactive accent glow behind the player dock and active track cover art.
+    PlayerGlow,
+    /// Minimalist 20-band gradient spectrum bars inside the bottom player dock.
+    #[default]
+    MinimalBars,
+}
+
+impl VisualizerMode {
+    /// Ordered list of selectable visualizer modes.
+    pub const ALL: [Self; 3] = [Self::Off, Self::PlayerGlow, Self::MinimalBars];
+
+    /// Concise display label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::PlayerGlow => "Player Glow",
+            Self::MinimalBars => "Minimal Bars",
+        }
+    }
+}
+
+/// Built-in 5-band equalizer presets (`60 Hz`, `230 Hz`, `910 Hz`, `3.6 kHz`, `14 kHz`).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum EqPreset {
+    /// Neutral flat response (`0 dB` across all bands).
+    #[default]
+    Flat,
+    /// Warm low-end lift.
+    BassBoost,
+    /// Clear midrange vocal focus.
+    Vocal,
+    /// Punchy sub-bass and crisp highs.
+    Electronic,
+    /// Gentle bass reduction and midrange presence for quiet listening.
+    LateNight,
+    /// User-adjusted custom 5-band curve.
+    Custom,
+}
+
+impl EqPreset {
+    /// Built-in selectable presets displayed in the Settings EQ bar.
+    pub const BUILTIN: [Self; 5] = [
+        Self::Flat,
+        Self::BassBoost,
+        Self::Vocal,
+        Self::Electronic,
+        Self::LateNight,
+    ];
+
+    /// Concise display label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Flat => "Flat",
+            Self::BassBoost => "Bass Boost",
+            Self::Vocal => "Vocal",
+            Self::Electronic => "Electronic",
+            Self::LateNight => "Late Night",
+            Self::Custom => "Custom",
+        }
+    }
+
+    /// Returns the 5-band gain curve in dB (`-12.0..=12.0`) for built-in presets.
+    #[must_use]
+    pub const fn gains_db(self) -> [f32; 5] {
+        match self {
+            Self::Flat | Self::Custom => [0.0, 0.0, 0.0, 0.0, 0.0],
+            Self::BassBoost => [6.0, 3.5, 0.0, 1.0, 2.0],
+            Self::Vocal => [-2.0, 1.0, 4.5, 3.5, 1.0],
+            Self::Electronic => [5.0, 2.0, -1.0, 3.0, 4.5],
+            Self::LateNight => [-3.0, 2.0, 3.0, 1.5, -2.5],
+        }
+    }
+}
+
 /// Persisted application configuration stored as UTF-8 JSON without BOM.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -70,6 +233,48 @@ pub struct AppSettings {
     pub dark_theme_enabled: bool,
     /// Selected native UI theme (`"dark_gray"` or `"amoled"`).
     pub theme: ThemeMode,
+    /// Selected 2-color accent gradient preset or `"adaptive_cover_glow"`.
+    #[serde(default)]
+    pub accent_preset: AccentPreset,
+    /// Optional path to a user-selected custom background image or animated GIF/WebP stored in `themes/`.
+    #[serde(default)]
+    pub custom_bg_path: Option<String>,
+    /// Dark readability scrim over custom background (`0.0..=0.90`, default `0.55`).
+    #[serde(default = "default_bg_dim")]
+    pub bg_dim: f32,
+    /// One-shot Gaussian/box blur radius in pixels for custom background (`0..=24`, default `0`).
+    #[serde(default)]
+    pub bg_blur: u8,
+    /// Translucent panel opacity over custom backgrounds (`0.35..=1.0`, default `0.86`).
+    #[serde(default = "default_panel_opacity")]
+    pub panel_opacity: f32,
+    /// Auto-match the active 2-color accent gradient from the custom background image.
+    #[serde(default)]
+    pub bg_auto_accent: bool,
+    /// Subtle radial canvas ambient glow intensity (`0.0..=1.0`, default `0.25`; `0.0` = Off / pure AMOLED).
+    #[serde(default = "default_ambient_glow_intensity")]
+    pub ambient_glow_intensity: f32,
+    /// Falling snow overlay mode (`off`, `light`, `heavy`).
+    #[serde(default)]
+    pub snow_mode: SnowMode,
+    /// Live PCM audio visualizer mode (`off`, `player_glow`, `minimal_bars`).
+    #[serde(default)]
+    pub visualizer_mode: VisualizerMode,
+    /// Whether the real-time 5-band biquad EQ is active (`false` = bypassed).
+    #[serde(default)]
+    pub eq_enabled: bool,
+    /// Active 5-band equalizer preset name.
+    #[serde(default)]
+    pub eq_preset: EqPreset,
+    /// 5-band equalizer gains in dB (`60 Hz`, `230 Hz`, `910 Hz`, `3.6 kHz`, `14 kHz`, `-12..=12`).
+    #[serde(default)]
+    pub eq_bands_db: [f32; 5],
+    /// Whether smooth RMS/peak volume normalization is enabled.
+    #[serde(default)]
+    pub volume_normalization: bool,
+    /// Whether OS-level Windows global hotkeys are registered for playback/like while unfocused.
+    #[serde(default)]
+    pub global_hotkeys_enabled: bool,
     /// Optional preferred audio output device name; `None` uses the system default.
     pub audio_device: Option<String>,
     /// Output volume normalized to `0.0..=1.0`.
@@ -99,6 +304,20 @@ impl Default for AppSettings {
             adblock_enabled: true,
             dark_theme_enabled: true,
             theme: ThemeMode::DarkGray,
+            accent_preset: AccentPreset::CoralRed,
+            custom_bg_path: None,
+            bg_dim: default_bg_dim(),
+            bg_blur: 0,
+            panel_opacity: default_panel_opacity(),
+            bg_auto_accent: false,
+            ambient_glow_intensity: default_ambient_glow_intensity(),
+            snow_mode: SnowMode::Light,
+            visualizer_mode: VisualizerMode::MinimalBars,
+            eq_enabled: false,
+            eq_preset: EqPreset::Flat,
+            eq_bands_db: [0.0; 5],
+            volume_normalization: false,
+            global_hotkeys_enabled: false,
             audio_device: None,
             volume: 1.0,
             minimize_to_tray: true,
@@ -115,6 +334,18 @@ const fn default_true() -> bool {
     true
 }
 
+const fn default_bg_dim() -> f32 {
+    0.55
+}
+
+const fn default_panel_opacity() -> f32 {
+    0.86
+}
+
+const fn default_ambient_glow_intensity() -> f32 {
+    0.25
+}
+
 /// Returns the default configuration directory matching the existing Tauri app.
 #[must_use]
 pub fn default_config_dir() -> Option<PathBuf> {
@@ -125,6 +356,12 @@ pub fn default_config_dir() -> Option<PathBuf> {
 #[must_use]
 pub fn default_local_data_dir() -> Option<PathBuf> {
     dirs::data_local_dir().map(|d| d.join(APP_IDENTIFIER))
+}
+
+/// Returns the user-uploaded custom theme backgrounds directory (`%LOCALAPPDATA%\io.github.reinqq.soundcloud\themes`).
+#[must_use]
+pub fn default_themes_dir() -> Option<PathBuf> {
+    default_local_data_dir().map(|d| d.join("themes"))
 }
 
 /// Returns the default path to `settings.json`.
@@ -427,6 +664,7 @@ impl AppSettings {
                     })?;
                     settings.discord_app_id = DISCORD_APP_ID.to_string();
                     settings.volume = sanitize_volume(settings.volume);
+                    settings.sanitize_visual_fields();
                     normalize_optional_datadome(&mut settings.datadome_cookie);
                     return Ok(settings);
                 }
@@ -468,6 +706,7 @@ impl AppSettings {
         let mut to_save = settings.clone();
         to_save.discord_app_id = DISCORD_APP_ID.to_string();
         to_save.volume = sanitize_volume(to_save.volume);
+        to_save.sanitize_visual_fields();
 
         let json = serde_json::to_string_pretty(&to_save)
             .map_err(|e| ScError::Parse(format!("failed to serialize settings: {e}")))?;
@@ -545,10 +784,36 @@ impl AppSettings {
         }
         self.discord_app_id = DISCORD_APP_ID.to_string();
         self.volume = sanitize_volume(self.volume);
+        self.sanitize_visual_fields();
         trim_non_empty(&mut self.audio_device);
         trim_non_empty(&mut self.oauth_token);
         trim_non_empty(&mut self.cached_client_id);
         normalize_optional_datadome(&mut self.datadome_cookie);
+    }
+
+    fn sanitize_visual_fields(&mut self) {
+        trim_non_empty(&mut self.custom_bg_path);
+        self.bg_dim = sanitize_unit_range(self.bg_dim, 0.0, 0.90, default_bg_dim());
+        self.bg_blur = self.bg_blur.min(24);
+        self.panel_opacity =
+            sanitize_unit_range(self.panel_opacity, 0.35, 1.0, default_panel_opacity());
+        self.ambient_glow_intensity = sanitize_unit_range(
+            self.ambient_glow_intensity,
+            0.0,
+            1.0,
+            default_ambient_glow_intensity(),
+        );
+        for gain in &mut self.eq_bands_db {
+            *gain = sanitize_unit_range(*gain, -12.0, 12.0, 0.0);
+        }
+    }
+}
+
+fn sanitize_unit_range(val: f32, min: f32, max: f32, fallback: f32) -> f32 {
+    if val.is_finite() {
+        val.clamp(min, max)
+    } else {
+        fallback
     }
 }
 
@@ -593,6 +858,40 @@ mod tests {
         assert_eq!(gray.ok().as_deref(), Some("\"dark_gray\""));
         let amoled = serde_json::to_string(&ThemeMode::Amoled);
         assert_eq!(amoled.ok().as_deref(), Some("\"amoled\""));
+        let adaptive = serde_json::to_string(&AccentPreset::AdaptiveCoverGlow);
+        assert_eq!(adaptive.ok().as_deref(), Some("\"adaptive_cover_glow\""));
+        let flame = serde_json::to_string(&AccentPreset::SoundCloudFlame);
+        assert_eq!(flame.ok().as_deref(), Some("\"sound_cloud_flame\""));
+        // Missing Stage 1 & 2 visual fields deserialize cleanly to defaults.
+        let legacy: Result<AppSettings, _> = serde_json::from_str(r#"{"theme":"amoled"}"#);
+        let parsed = legacy.ok();
+        assert_eq!(parsed.as_ref().map(|s| s.accent_preset), Some(AccentPreset::CoralRed));
+        assert_eq!(parsed.as_ref().map(|s| s.snow_mode), Some(SnowMode::Light));
+        // Explicitly saved `"snow_mode": "off"` must still be respected.
+        let explicit_off: Result<AppSettings, _> = serde_json::from_str(r#"{"snow_mode":"off"}"#);
+        assert_eq!(
+            explicit_off.ok().map(|s| s.snow_mode),
+            Some(SnowMode::Off)
+        );
+        assert_eq!(AppSettings::default().snow_mode, SnowMode::Light);
+        assert_eq!(
+            parsed.as_ref().map(|s| s.visualizer_mode),
+            Some(VisualizerMode::MinimalBars)
+        );
+        assert_eq!(parsed.as_ref().and_then(|s| s.custom_bg_path.as_deref()), None);
+        if let Some(mut s) = parsed {
+            assert!((s.bg_dim - 0.55).abs() < 1e-4);
+            assert!((s.ambient_glow_intensity - 0.25).abs() < 1e-4);
+            s.bg_dim = 4.0;
+            s.bg_blur = 99;
+            s.panel_opacity = 0.05;
+            s.ambient_glow_intensity = f32::NAN;
+            s.validate_and_sanitize();
+            assert!((s.bg_dim - 0.90).abs() < 1e-4);
+            assert_eq!(s.bg_blur, 24);
+            assert!((s.panel_opacity - 0.35).abs() < 1e-4);
+            assert!((s.ambient_glow_intensity - 0.25).abs() < 1e-4);
+        }
     }
 
     #[test]

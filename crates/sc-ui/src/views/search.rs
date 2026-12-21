@@ -101,7 +101,7 @@ pub fn view<'a>(
                 button(text("Retry").size(12.5).font(FONT_UI_MEDIUM))
                     .padding([7, 16])
                     .on_press(Message::SearchSubmit)
-                    .style(theme::coral_button(999.0)),
+                    .style(theme::accent_button(pal, 999.0)),
             ]
             .spacing(8),
         );

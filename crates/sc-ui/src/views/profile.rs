@@ -93,7 +93,7 @@ pub fn view<'a>(
                 .width(Length::Fill)
                 .height(Length::Fixed(164.0))
                 .style(move |_| container::Style {
-                    background: Some(Color::from_rgba(250.0 / 255.0, 36.0 / 255.0, 60.0 / 255.0, 0.14).into()),
+                    background: Some(pal.accent_soft.into()),
                     border: Border {
                         color: pal.border,
                         width: 1.0,
@@ -126,13 +126,13 @@ pub fn view<'a>(
         .align_y(Alignment::Center);
         if p.verified {
             name_row = name_row.push(
-                container(icons::check(11.0, Color::WHITE))
+                container(icons::check(11.0, pal.on_accent))
                     .width(Length::Fixed(20.0))
                     .height(Length::Fixed(20.0))
                     .center_x(Length::Fixed(20.0))
                     .center_y(Length::Fixed(20.0))
                     .style(move |_| container::Style {
-                        background: Some(pal.accent.into()),
+                        background: Some(pal.accent_gradient.linear_diagonal().into()),
                         border: Border {
                             radius: 999.0.into(),
                             ..Default::default()
@@ -177,7 +177,7 @@ pub fn view<'a>(
                     if is_following {
                         theme::ghost_button(pal, 999.0)(t, s)
                     } else {
-                        theme::coral_button(999.0)(t, s)
+                        theme::accent_button(pal, 999.0)(t, s)
                     }
                 });
             if !follow_busy {

@@ -6,14 +6,15 @@
 
 use crate::models::format_duration;
 use crate::motion::lerp_color;
-use crate::theme::{AppPalette, FONT_MONO};
+use crate::theme::{AccentGradient, AppPalette, FONT_MONO};
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::renderer::{self as adv_renderer};
 use iced::advanced::widget::{self, tree, Operation, Widget};
 use iced::advanced::{overlay, Clipboard, Shell};
 use iced::mouse;
 use iced::widget::canvas::{
-    self, gradient, Action, Canvas, Event, Frame, Geometry, LineCap, LineJoin, Path, Stroke, Text,
+    self, gradient, Action, Canvas, Event, Frame, Geometry, Gradient as CanvasGradient, LineCap,
+    LineJoin, Path, Stroke, Text,
 };
 use iced::widget::image::{FilterMethod, Handle as ImageHandle, Image};
 use iced::{Color, ContentFit, Element, Length, Point, Rectangle, Renderer, Size, Theme, Vector};
@@ -63,6 +64,80 @@ pub fn build_ambient_glow_texture(rgb: [f32; 3], peak_opacity: f32) -> ImageHand
     }
 
     ImageHandle::from_rgba(GLOW_TEX_W, GLOW_TEX_H, rgba)
+}
+
+/// Generates a cached `256x160` RGBA dual-lobe ambient background glow tinted by both stops
+/// of the active [`AccentGradient`] (`start` upper-left + `end` upper-right), with triangular
+/// dithering to prevent 8-bit contour banding on `#000000` AMOLED.
+#[must_use]
+pub fn build_canvas_ambient_glow_texture(
+    start_rgb: [f32; 3],
+    end_rgb: [f32; 3],
+    intensity: f32,
+) -> ImageHandle {
+    let w = GLOW_TEX_W as usize;
+    let h = GLOW_TEX_H as usize;
+    // Restrained upper peak (max ~0.22 alpha at 100% intensity, ~0.06 at default 25%) so dark
+    // text contrast stays high across both Dark Gray and AMOLED surfaces.
+    let strength = intensity.clamp(0.0, 1.0);
+    let alpha_peak = strength * 0.22;
+    let mut rgba = Vec::with_capacity(w * h * 4);
+
+    for y in 0..h {
+        let ny = (y as f32 + 0.5) / h as f32;
+        for x in 0..w {
+            let nx = (x as f32 + 0.5) / w as f32;
+            // Left/upper-center primary glow lobe (`start_rgb`).
+            let dx1 = (nx - 0.24) / 0.72;
+            let dy1 = (ny - 0.06) / 0.78;
+            let d1 = dx1 * dx1 + dy1 * dy1;
+            let lobe1 = (-d1 * 2.1).exp() * (1.0 - d1.min(1.0)).powi(2);
+
+            // Right/upper-center secondary glow lobe (`end_rgb`).
+            let dx2 = (nx - 0.78) / 0.68;
+            let dy2 = (ny - 0.14) / 0.72;
+            let d2 = dx2 * dx2 + dy2 * dy2;
+            let lobe2 = (-d2 * 2.3).exp() * (1.0 - d2.min(1.0)).powi(2) * 0.82;
+
+            let sum = lobe1 + lobe2;
+            let total = (sum * 0.92).clamp(0.0, 1.0);
+            let (r, g, b) = if sum > 1e-5 {
+                let w1 = lobe1 / sum;
+                let w2 = lobe2 / sum;
+                (
+                    start_rgb[0].clamp(0.0, 1.0) * w1 + end_rgb[0].clamp(0.0, 1.0) * w2,
+                    start_rgb[1].clamp(0.0, 1.0) * w1 + end_rgb[1].clamp(0.0, 1.0) * w2,
+                    start_rgb[2].clamp(0.0, 1.0) * w1 + end_rgb[2].clamp(0.0, 1.0) * w2,
+                )
+            } else {
+                (start_rgb[0], start_rgb[1], start_rgb[2])
+            };
+
+            let tpdf = triangular_dither(x as u32, y as u32) * 1.5;
+            let a_f = (total * alpha_peak * 255.0 + tpdf).clamp(0.0, 255.0);
+            let r_f = (r * 255.0 + tpdf * 0.5).clamp(0.0, 255.0);
+            let g_f = (g * 255.0 + tpdf * 0.5).clamp(0.0, 255.0);
+            let b_f = (b * 255.0 + tpdf * 0.5).clamp(0.0, 255.0);
+
+            rgba.push(r_f as u8);
+            rgba.push(g_f as u8);
+            rgba.push(b_f as u8);
+            rgba.push(a_f as u8);
+        }
+    }
+
+    ImageHandle::from_rgba(GLOW_TEX_W, GLOW_TEX_H, rgba)
+}
+
+/// Renders a precomputed full-window ambient glow backdrop layer behind the UI layout.
+#[must_use]
+pub fn canvas_ambient_glow_layer<'a, Message: 'a>(handle: &ImageHandle) -> Element<'a, Message> {
+    Image::new(handle.clone())
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .content_fit(ContentFit::Fill)
+        .filter_method(FilterMethod::Linear)
+        .into()
 }
 
 /// Renders a precomputed dithered ambient glow texture stretching softly behind a hero region.
@@ -134,7 +209,6 @@ fn classify_bar_role(
 }
 
 const HOVER_PREVIEW_COLOR: Color = Color::from_rgba(1.0, 1.0, 1.0, 0.28);
-const PLAYHEAD_GLOW_COLOR: Color = Color::from_rgb(1.0, 0x4f as f32 / 255.0, 0x66 as f32 / 255.0);
 
 /// Comment pin marker rendered along the bottom edge of [`WaveformScrubber`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -494,11 +568,13 @@ impl<Message: Clone> canvas::Program<Message, Theme, Renderer> for WaveformScrub
 
             let color = match classify_bar_role(ratio, active_ratio, show_progress, hover_ratio) {
                 ScrubberBarRole::Played => {
+                    let grad_color = self.palette.accent_gradient.sample(ratio);
                     if animate_energy && gauss > 0.04 {
                         let t = (gauss * (0.38 + 0.62 * energy_mix)).clamp(0.0, 1.0);
-                        lerp_color(self.palette.accent, PLAYHEAD_GLOW_COLOR, t)
+                        let glow = lerp_color(grad_color, Color::WHITE, 0.26);
+                        lerp_color(grad_color, glow, t)
                     } else {
-                        self.palette.accent
+                        grad_color
                     }
                 }
                 ScrubberBarRole::HoverPreview => preview_color,
@@ -702,21 +778,23 @@ pub fn bottom_fade_scrim<'a, Message: 'a>(canvas_bg: Color, height: f32) -> Elem
         .into()
 }
 
-/// GPU vector heart icon with smooth scale bounce pop (`1.0 -> 1.24 -> 1.0`) and optional
-/// expanding halo ring on Like — zero SVG atlas rerasterization.
+/// GPU vector heart icon with smooth scale bounce pop (`1.0 -> 1.24 -> 1.0`), 2-color gradient
+/// fill when liked, and optional expanding halo ring — zero SVG atlas rerasterization.
 #[must_use]
 pub fn animated_heart_icon<'a, Message: 'a>(
     box_size: f32,
     glyph_size: f32,
     liked: bool,
-    color: Color,
+    outline_color: Color,
+    liked_gradient: AccentGradient,
     pop_scale: f32,
     ring_progress: Option<f32>,
 ) -> Element<'a, Message> {
     struct HeartGlyph {
         glyph_size: f32,
         liked: bool,
-        color: Color,
+        outline_color: Color,
+        liked_gradient: AccentGradient,
         pop_scale: f32,
         ring_progress: Option<f32>,
     }
@@ -734,6 +812,7 @@ pub fn animated_heart_icon<'a, Message: 'a>(
             let mut frame = Frame::new(renderer, bounds.size());
             let cx = bounds.width * 0.5;
             let cy = bounds.height * 0.5;
+            let ring_color = self.liked_gradient.solid();
 
             if let Some(p) = self.ring_progress {
                 let u = p.clamp(0.0, 1.0);
@@ -745,7 +824,12 @@ pub fn animated_heart_icon<'a, Message: 'a>(
                         &ring,
                         Stroke::default()
                             .with_width(1.4 * (1.0 - 0.4 * u))
-                            .with_color(Color::from_rgba(self.color.r, self.color.g, self.color.b, alpha)),
+                            .with_color(Color::from_rgba(
+                                ring_color.r,
+                                ring_color.g,
+                                ring_color.b,
+                                alpha,
+                            )),
                     );
                 }
             }
@@ -763,13 +847,20 @@ pub fn animated_heart_icon<'a, Message: 'a>(
             });
 
             if self.liked {
-                frame.fill(&heart, self.color);
+                let half = self.glyph_size * 0.5;
+                let grad = gradient::Linear::new(
+                    Point::new(cx - half, cy - half),
+                    Point::new(cx + half, cy + half),
+                )
+                .add_stop(0.0, self.liked_gradient.start)
+                .add_stop(1.0, self.liked_gradient.end);
+                frame.fill(&heart, grad);
             } else {
                 frame.stroke(
                     &heart,
                     Stroke::default()
                         .with_width((1.75 * s).max(1.2))
-                        .with_color(self.color)
+                        .with_color(self.outline_color)
                         .with_line_cap(LineCap::Round)
                         .with_line_join(LineJoin::Round),
                 );
@@ -782,7 +873,8 @@ pub fn animated_heart_icon<'a, Message: 'a>(
     Canvas::new(HeartGlyph {
         glyph_size,
         liked,
-        color,
+        outline_color,
+        liked_gradient,
         pop_scale: if pop_scale.is_finite() { pop_scale } else { 1.0 },
         ring_progress,
     })
@@ -914,14 +1006,16 @@ pub fn sliding_tab_backdrop<'a, Message: 'a>(
     .into()
 }
 
-/// Subtle expanding ripple ring behind the circular Play/Pause dock button on press/toggle.
+/// MSAA rounded-square 2-color gradient backdrop for the header SoundCloud brand emblem.
 #[must_use]
-pub fn dock_play_pulse<'a, Message: 'a>(size: f32, pulse: f32, accent: Color) -> Element<'a, Message> {
-    struct PlayPulse {
-        pulse: f32,
-        accent: Color,
+pub fn brand_logo_backdrop<'a, Message: 'a>(
+    size: f32,
+    accent_gradient: AccentGradient,
+) -> Element<'a, Message> {
+    struct BrandBadge {
+        gradient: AccentGradient,
     }
-    impl<Message> canvas::Program<Message, Theme, Renderer> for PlayPulse {
+    impl<Message> canvas::Program<Message, Theme, Renderer> for BrandBadge {
         type State = ();
         fn draw(
             &self,
@@ -932,34 +1026,503 @@ pub fn dock_play_pulse<'a, Message: 'a>(size: f32, pulse: f32, accent: Color) ->
             _cursor: mouse::Cursor,
         ) -> Vec<Geometry<Renderer>> {
             let mut frame = Frame::new(renderer, bounds.size());
+            let r = bounds.width * (228.0 / 1024.0);
+            let rect = Path::rounded_rectangle(Point::ORIGIN, bounds.size(), r.into());
+            let grad = gradient::Linear::new(
+                Point::ORIGIN,
+                Point::new(bounds.width, bounds.height),
+            )
+            .add_stop(0.0, self.gradient.start)
+            .add_stop(1.0, self.gradient.end);
+            frame.fill(&rect, grad);
+            vec![frame.into_geometry()]
+        }
+    }
+    Canvas::new(BrandBadge {
+        gradient: accent_gradient,
+    })
+    .width(Length::Fixed(size))
+    .height(Length::Fixed(size))
+    .into()
+}
+
+/// MSAA circular Play/Pause transport disc with smooth vector Play/Pause morph, hover highlight,
+/// and subtle expanding accent-gradient press pulse ring.
+#[must_use]
+pub fn transport_play_disc<'a, Message: 'a>(
+    box_size: f32,
+    disc_diameter: f32,
+    is_buffering: bool,
+    morph: f32,
+    pulse: f32,
+    accent_gradient: AccentGradient,
+) -> Element<'a, Message> {
+    struct PlayDisc {
+        disc_diameter: f32,
+        is_buffering: bool,
+        morph: f32,
+        pulse: f32,
+        accent_gradient: AccentGradient,
+    }
+    impl<Message> canvas::Program<Message, Theme, Renderer> for PlayDisc {
+        type State = ();
+        fn draw(
+            &self,
+            _state: &(),
+            renderer: &Renderer,
+            _theme: &Theme,
+            bounds: Rectangle,
+            cursor: mouse::Cursor,
+        ) -> Vec<Geometry<Renderer>> {
+            let mut frame = Frame::new(renderer, bounds.size());
+            let cx = bounds.width * 0.5;
+            let cy = bounds.height * 0.5;
+            let disc_r = self.disc_diameter * 0.5;
+
             let p = self.pulse.clamp(0.0, 1.0);
             if p > 0.01 {
                 let progress = 1.0 - p;
-                let cx = bounds.width * 0.5;
-                let cy = bounds.height * 0.5;
-                let r = 17.0 + progress * 6.5;
+                let r = disc_r + progress * 5.5;
                 let ring = Path::circle(Point::new(cx, cy), r);
+                let grad = gradient::Linear::new(
+                    Point::new(cx - r, cy - r),
+                    Point::new(cx + r, cy + r),
+                )
+                .add_stop(
+                    0.0,
+                    Color::from_rgba(
+                        self.accent_gradient.start.r,
+                        self.accent_gradient.start.g,
+                        self.accent_gradient.start.b,
+                        p * 0.62,
+                    ),
+                )
+                .add_stop(
+                    1.0,
+                    Color::from_rgba(
+                        self.accent_gradient.end.r,
+                        self.accent_gradient.end.g,
+                        self.accent_gradient.end.b,
+                        p * 0.62,
+                    ),
+                );
                 frame.stroke(
                     &ring,
-                    Stroke::default()
-                        .with_width(1.5)
-                        .with_color(Color::from_rgba(
-                            self.accent.r,
-                            self.accent.g,
-                            self.accent.b,
-                            p * 0.55,
-                        )),
+                    Stroke {
+                        style: CanvasGradient::Linear(grad).into(),
+                        width: 1.6,
+                        ..Stroke::default()
+                    },
                 );
+            }
+
+            let hovered = cursor.is_over(bounds);
+            let disc_bg = if hovered {
+                Color::WHITE
+            } else {
+                Color::from_rgb(0xf2 as f32 / 255.0, 0xf2 as f32 / 255.0, 0xf5 as f32 / 255.0)
+            };
+            // Subtle tactile spring recoil right after press without shifting layout bounds.
+            let visual_r = disc_r * (1.0 - p * 0.065);
+            let disc = Path::circle(Point::new(cx, cy), visual_r);
+            frame.fill(&disc, disc_bg);
+
+            let glyph_base = Color::from_rgb(0x0e as f32 / 255.0, 0x0e as f32 / 255.0, 0x11 as f32 / 255.0);
+            if self.is_buffering {
+                for offset in [-4.5_f32, 0.0, 4.5] {
+                    let dot = Path::circle(Point::new(cx + offset, cy), 1.5);
+                    frame.fill(&dot, glyph_base);
+                }
+                return vec![frame.into_geometry()];
+            }
+
+            let m = self.morph.clamp(0.0, 1.0);
+            let play_alpha = (1.0 - m).clamp(0.0, 1.0);
+            if play_alpha > 0.01 {
+                let c = Color::from_rgba(glyph_base.r, glyph_base.g, glyph_base.b, play_alpha);
+                // Optically centered equilateral-feel play triangle with smooth rounded apexes.
+                let s = 14.5 / 24.0;
+                let pt = |vx: f32, vy: f32| Point::new(cx + (vx - 11.4) * s, cy + (vy - 12.0) * s);
+                let tri = Path::new(|b| {
+                    b.move_to(pt(7.6, 5.4));
+                    b.line_to(pt(18.6, 12.0));
+                    b.line_to(pt(7.6, 18.6));
+                    b.close();
+                });
+                frame.fill(&tri, c);
+                frame.stroke(
+                    &tri,
+                    Stroke::default()
+                        .with_width(1.1)
+                        .with_color(c)
+                        .with_line_join(LineJoin::Round)
+                        .with_line_cap(LineCap::Round),
+                );
+            }
+
+            if m > 0.01 {
+                let c = Color::from_rgba(glyph_base.r, glyph_base.g, glyph_base.b, m);
+                let bar_w = 3.1_f32;
+                let bar_h = 11.4_f32;
+                let gap = 2.6_f32;
+                let left = Path::rounded_rectangle(
+                    Point::new(cx - gap * 0.5 - bar_w, cy - bar_h * 0.5),
+                    Size::new(bar_w, bar_h),
+                    1.1.into(),
+                );
+                let right = Path::rounded_rectangle(
+                    Point::new(cx + gap * 0.5, cy - bar_h * 0.5),
+                    Size::new(bar_w, bar_h),
+                    1.1.into(),
+                );
+                frame.fill(&left, c);
+                frame.fill(&right, c);
+            }
+
+            vec![frame.into_geometry()]
+        }
+    }
+
+    Canvas::new(PlayDisc {
+        disc_diameter,
+        is_buffering,
+        morph: if morph.is_finite() { morph } else { 0.0 },
+        pulse: if pulse.is_finite() { pulse } else { 0.0 },
+        accent_gradient,
+    })
+    .width(Length::Fixed(box_size))
+    .height(Length::Fixed(box_size))
+    .into()
+}
+
+/// Crisp MSAA vector Previous / Next transport icon (`is_next = false` for Previous, `true` for Next).
+#[must_use]
+pub fn transport_skip_icon<'a, Message: 'a>(
+    size: f32,
+    is_next: bool,
+    color: Color,
+) -> Element<'a, Message> {
+    struct SkipIcon {
+        is_next: bool,
+        color: Color,
+    }
+    impl<Message> canvas::Program<Message, Theme, Renderer> for SkipIcon {
+        type State = ();
+        fn draw(
+            &self,
+            _state: &(),
+            renderer: &Renderer,
+            _theme: &Theme,
+            bounds: Rectangle,
+            _cursor: mouse::Cursor,
+        ) -> Vec<Geometry<Renderer>> {
+            let mut frame = Frame::new(renderer, bounds.size());
+            let cx = bounds.width * 0.5;
+            let cy = bounds.height * 0.5;
+            let s = bounds.width.min(bounds.height) / 24.0;
+            let mirror = if self.is_next { 1.0_f32 } else { -1.0_f32 };
+            let pt = |vx: f32, vy: f32| {
+                Point::new(cx + (vx - 12.0) * s * mirror, cy + (vy - 12.0) * s)
+            };
+
+            let tri = Path::new(|b| {
+                b.move_to(pt(6.2, 6.2));
+                b.line_to(pt(14.8, 12.0));
+                b.line_to(pt(6.2, 17.8));
+                b.close();
+            });
+            frame.fill(&tri, self.color);
+            frame.stroke(
+                &tri,
+                Stroke::default()
+                    .with_width((1.2 * s).max(0.9))
+                    .with_color(self.color)
+                    .with_line_join(LineJoin::Round)
+                    .with_line_cap(LineCap::Round),
+            );
+
+            let bar_w = (2.1 * s).max(1.5);
+            let bar_h = 12.4 * s;
+            let bar_cx = cx + 5.6 * s * mirror;
+            let bar = Path::rounded_rectangle(
+                Point::new(bar_cx - bar_w * 0.5, cy - bar_h * 0.5),
+                Size::new(bar_w, bar_h),
+                (bar_w * 0.5).into(),
+            );
+            frame.fill(&bar, self.color);
+            vec![frame.into_geometry()]
+        }
+    }
+
+    Canvas::new(SkipIcon { is_next, color })
+        .width(Length::Fixed(size))
+        .height(Length::Fixed(size))
+        .into()
+}
+
+/// Crisp MSAA vector Shuffle transport icon blending smoothly into the active 2-color gradient.
+#[must_use]
+pub fn transport_shuffle_icon<'a, Message: 'a>(
+    size: f32,
+    inactive_color: Color,
+    accent_gradient: AccentGradient,
+    active_weight: f32,
+) -> Element<'a, Message> {
+    struct ShuffleIcon {
+        inactive_color: Color,
+        accent_gradient: AccentGradient,
+        active_weight: f32,
+    }
+    impl<Message> canvas::Program<Message, Theme, Renderer> for ShuffleIcon {
+        type State = ();
+        fn draw(
+            &self,
+            _state: &(),
+            renderer: &Renderer,
+            _theme: &Theme,
+            bounds: Rectangle,
+            _cursor: mouse::Cursor,
+        ) -> Vec<Geometry<Renderer>> {
+            let mut frame = Frame::new(renderer, bounds.size());
+            let cx = bounds.width * 0.5;
+            let cy = bounds.height * 0.5;
+            let s = bounds.width.min(bounds.height) / 24.0;
+            let pt = |vx: f32, vy: f32| Point::new(cx + (vx - 12.0) * s, cy + (vy - 12.0) * s);
+
+            let w = self.active_weight.clamp(0.0, 1.0);
+            let start_c = lerp_color(self.inactive_color, self.accent_gradient.start, w);
+            let end_c = lerp_color(self.inactive_color, self.accent_gradient.end, w);
+            let grad = gradient::Linear::new(pt(3.5, 4.0), pt(20.5, 20.0))
+                .add_stop(0.0, start_c)
+                .add_stop(1.0, end_c);
+            let stroke = Stroke {
+                style: CanvasGradient::Linear(grad).into(),
+                width: (1.85 * s).max(1.25),
+                line_cap: LineCap::Round,
+                line_join: LineJoin::Round,
+                ..Stroke::default()
+            };
+
+            // Smooth S-curve crossing bottom-left -> top-right.
+            let rise = Path::new(|b| {
+                b.move_to(pt(3.5, 17.5));
+                b.line_to(pt(6.8, 17.5));
+                b.bezier_curve_to(pt(11.0, 17.5), pt(12.8, 6.5), pt(17.2, 6.5));
+                b.line_to(pt(20.2, 6.5));
+            });
+            frame.stroke(&rise, stroke);
+
+            // Top-right arrowhead.
+            let arrow_top = Path::new(|b| {
+                b.move_to(pt(17.4, 3.7));
+                b.line_to(pt(20.4, 6.5));
+                b.line_to(pt(17.4, 9.3));
+            });
+            frame.stroke(&arrow_top, stroke);
+
+            // Split top-left -> bottom-right segments (clean gap at crossing).
+            let fall_left = Path::new(|b| {
+                b.move_to(pt(3.5, 6.5));
+                b.line_to(pt(6.8, 6.5));
+                b.quadratic_curve_to(pt(8.9, 6.5), pt(10.1, 8.7));
+            });
+            frame.stroke(&fall_left, stroke);
+
+            let fall_right = Path::new(|b| {
+                b.move_to(pt(13.8, 15.1));
+                b.quadratic_curve_to(pt(15.0, 17.5), pt(17.2, 17.5));
+                b.line_to(pt(20.2, 17.5));
+            });
+            frame.stroke(&fall_right, stroke);
+
+            // Bottom-right arrowhead.
+            let arrow_bot = Path::new(|b| {
+                b.move_to(pt(17.4, 14.7));
+                b.line_to(pt(20.4, 17.5));
+                b.line_to(pt(17.4, 20.3));
+            });
+            frame.stroke(&arrow_bot, stroke);
+
+            vec![frame.into_geometry()]
+        }
+    }
+
+    Canvas::new(ShuffleIcon {
+        inactive_color,
+        accent_gradient,
+        active_weight,
+    })
+    .width(Length::Fixed(size))
+    .height(Length::Fixed(size))
+    .into()
+}
+
+/// Crisp MSAA vector Repeat transport icon with an internal centered `"1"` badge when `repeat_one`
+/// is active so the control never changes horizontal width.
+#[must_use]
+pub fn transport_repeat_icon<'a, Message: 'a>(
+    size: f32,
+    repeat_one: bool,
+    inactive_color: Color,
+    accent_gradient: AccentGradient,
+    active_weight: f32,
+) -> Element<'a, Message> {
+    struct RepeatIcon {
+        repeat_one: bool,
+        inactive_color: Color,
+        accent_gradient: AccentGradient,
+        active_weight: f32,
+    }
+    impl<Message> canvas::Program<Message, Theme, Renderer> for RepeatIcon {
+        type State = ();
+        fn draw(
+            &self,
+            _state: &(),
+            renderer: &Renderer,
+            _theme: &Theme,
+            bounds: Rectangle,
+            _cursor: mouse::Cursor,
+        ) -> Vec<Geometry<Renderer>> {
+            let mut frame = Frame::new(renderer, bounds.size());
+            let cx = bounds.width * 0.5;
+            let cy = bounds.height * 0.5;
+            let s = bounds.width.min(bounds.height) / 24.0;
+            let pt = |vx: f32, vy: f32| Point::new(cx + (vx - 12.0) * s, cy + (vy - 12.0) * s);
+
+            let w = self.active_weight.clamp(0.0, 1.0);
+            let start_c = lerp_color(self.inactive_color, self.accent_gradient.start, w);
+            let end_c = lerp_color(self.inactive_color, self.accent_gradient.end, w);
+            let grad = gradient::Linear::new(pt(3.5, 4.0), pt(20.5, 20.0))
+                .add_stop(0.0, start_c)
+                .add_stop(1.0, end_c);
+            let stroke = Stroke {
+                style: CanvasGradient::Linear(grad).into(),
+                width: (1.85 * s).max(1.25),
+                line_cap: LineCap::Round,
+                line_join: LineJoin::Round,
+                ..Stroke::default()
+            };
+
+            // Top track: left rise -> rounded corner -> top bar -> arrowhead.
+            let top_loop = Path::new(|b| {
+                b.move_to(pt(3.8, 11.2));
+                b.line_to(pt(3.8, 9.0));
+                b.quadratic_curve_to(pt(3.8, 6.2), pt(6.6, 6.2));
+                b.line_to(pt(20.0, 6.2));
+            });
+            frame.stroke(&top_loop, stroke);
+
+            let arrow_top = Path::new(|b| {
+                b.move_to(pt(17.2, 3.4));
+                b.line_to(pt(20.2, 6.2));
+                b.line_to(pt(17.2, 9.0));
+            });
+            frame.stroke(&arrow_top, stroke);
+
+            // Bottom track: right drop -> rounded corner -> bottom bar -> arrowhead.
+            let bot_loop = Path::new(|b| {
+                b.move_to(pt(20.2, 12.8));
+                b.line_to(pt(20.2, 15.0));
+                b.quadratic_curve_to(pt(20.2, 17.8), pt(17.4, 17.8));
+                b.line_to(pt(4.0, 17.8));
+            });
+            frame.stroke(&bot_loop, stroke);
+
+            let arrow_bot = Path::new(|b| {
+                b.move_to(pt(6.8, 15.0));
+                b.line_to(pt(3.8, 17.8));
+                b.line_to(pt(6.8, 20.6));
+            });
+            frame.stroke(&arrow_bot, stroke);
+
+            if self.repeat_one {
+                let one_stroke = Stroke::default()
+                    .with_width((1.7 * s).max(1.15))
+                    .with_color(self.accent_gradient.text_accent())
+                    .with_line_cap(LineCap::Round)
+                    .with_line_join(LineJoin::Round);
+                let one = Path::new(|b| {
+                    b.move_to(pt(10.8, 10.2));
+                    b.line_to(pt(12.2, 9.0));
+                    b.line_to(pt(12.2, 14.8));
+                });
+                frame.stroke(&one, one_stroke);
+            }
+
+            vec![frame.into_geometry()]
+        }
+    }
+
+    Canvas::new(RepeatIcon {
+        repeat_one,
+        inactive_color,
+        accent_gradient,
+        active_weight,
+    })
+    .width(Length::Fixed(size))
+    .height(Length::Fixed(size))
+    .into()
+}
+
+/// Crisp MSAA circular active-state dot overlaid below Shuffle/Repeat without affecting alignment.
+#[must_use]
+pub fn transport_active_dot<'a, Message: 'a>(
+    diameter: f32,
+    alpha: f32,
+    accent_gradient: AccentGradient,
+) -> Element<'a, Message> {
+    struct ActiveDot {
+        alpha: f32,
+        accent_gradient: AccentGradient,
+    }
+    impl<Message> canvas::Program<Message, Theme, Renderer> for ActiveDot {
+        type State = ();
+        fn draw(
+            &self,
+            _state: &(),
+            renderer: &Renderer,
+            _theme: &Theme,
+            bounds: Rectangle,
+            _cursor: mouse::Cursor,
+        ) -> Vec<Geometry<Renderer>> {
+            let mut frame = Frame::new(renderer, bounds.size());
+            let a = self.alpha.clamp(0.0, 1.0);
+            if a > 0.01 {
+                let r = bounds.width.min(bounds.height) * 0.5;
+                let dot = Path::circle(Point::new(bounds.width * 0.5, bounds.height * 0.5), r);
+                let grad = gradient::Linear::new(
+                    Point::ORIGIN,
+                    Point::new(bounds.width, bounds.height),
+                )
+                .add_stop(
+                    0.0,
+                    Color::from_rgba(
+                        self.accent_gradient.start.r,
+                        self.accent_gradient.start.g,
+                        self.accent_gradient.start.b,
+                        a,
+                    ),
+                )
+                .add_stop(
+                    1.0,
+                    Color::from_rgba(
+                        self.accent_gradient.end.r,
+                        self.accent_gradient.end.g,
+                        self.accent_gradient.end.b,
+                        a,
+                    ),
+                );
+                frame.fill(&dot, grad);
             }
             vec![frame.into_geometry()]
         }
     }
-    Canvas::new(PlayPulse {
-        pulse: if pulse.is_finite() { pulse } else { 0.0 },
-        accent,
+    Canvas::new(ActiveDot {
+        alpha,
+        accent_gradient,
     })
-    .width(Length::Fixed(size))
-    .height(Length::Fixed(size))
+    .width(Length::Fixed(diameter))
+    .height(Length::Fixed(diameter))
     .into()
 }
 
@@ -1141,6 +1704,154 @@ pub fn clipped_slide<'a, Message: 'a>(
     })
 }
 
+/// Exact capsule dimensions and symmetric thumb inset for [`pill_toggle`].
+pub const TOGGLE_W: f32 = 42.0;
+/// Capsule height (`22px`, radius `11px`).
+pub const TOGGLE_H: f32 = 22.0;
+/// White circular thumb diameter (`16px` -> exact `3px` inset on top, bottom, left/right).
+pub const TOGGLE_THUMB_D: f32 = 16.0;
+/// Exact symmetric thumb inset (`3px`).
+pub const TOGGLE_INSET: f32 = (TOGGLE_H - TOGGLE_THUMB_D) * 0.5;
+
+struct PillToggleProgram {
+    is_on: bool,
+    thumb_pos: f32,
+    pal: AppPalette,
+}
+
+impl<Message> canvas::Program<Message> for PillToggleProgram {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> Vec<Geometry> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        let w = bounds.width;
+        let h = bounds.height;
+        let hovered = cursor.is_over(bounds);
+        let t = self.thumb_pos.clamp(0.0, 1.0);
+
+        // Inset by 0.5px so the 1px capsule border renders razor-sharp with zero clipping at 100/125/150% DPI.
+        let pill = Path::rounded_rectangle(
+            Point::new(0.5, 0.5),
+            Size::new((w - 1.0).max(2.0), (h - 1.0).max(2.0)),
+            ((h - 1.0) * 0.5).into(),
+        );
+
+        let track = if hovered {
+            self.pal.switch_off_hover
+        } else {
+            self.pal.switch_off
+        };
+        frame.fill(&pill, track);
+
+        if t > 0.005 {
+            let mut s = if hovered {
+                lerp_color(self.pal.accent_gradient.start, Color::WHITE, 0.10)
+            } else {
+                self.pal.accent_gradient.start
+            };
+            let mut e = if hovered {
+                lerp_color(self.pal.accent_gradient.end, Color::WHITE, 0.10)
+            } else {
+                self.pal.accent_gradient.end
+            };
+            s.a *= t;
+            e.a *= t;
+            let grad = gradient::Linear::new(Point::new(0.0, 0.0), Point::new(w, h))
+                .add_stop(0.0, s)
+                .add_stop(1.0, e);
+            frame.fill(&pill, CanvasGradient::Linear(grad));
+        }
+
+        let border_col = lerp_color(
+            self.pal.modal_border,
+            Color::from_rgba(1.0, 1.0, 1.0, 0.18),
+            t,
+        );
+        frame.stroke(
+            &pill,
+            Stroke {
+                style: border_col.into(),
+                width: 1.0,
+                ..Default::default()
+            },
+        );
+
+        // Exact pixel-symmetric 16px circular thumb with 3px inset top/bottom/left(t=0)/right(t=1).
+        let thumb_r = TOGGLE_THUMB_D * 0.5;
+        let cy = h * 0.5;
+        let off_cx = TOGGLE_INSET + thumb_r;
+        let on_cx = w - TOGGLE_INSET - thumb_r;
+        let cx = off_cx + (on_cx - off_cx) * t;
+        let center = Point::new(cx, cy);
+
+        // Subtle dark halo behind thumb keeps white circle crisp on bright gradients (Acid Lime / Neon Bloom).
+        let halo = Path::circle(center, thumb_r + 0.6);
+        frame.fill(&halo, Color::from_rgba(0.0, 0.0, 0.0, 0.20));
+
+        let thumb = Path::circle(center, thumb_r);
+        let _ = self.is_on;
+        frame.fill(&thumb, Color::WHITE);
+
+        vec![frame.into_geometry()]
+    }
+
+    fn mouse_interaction(
+        &self,
+        _state: &Self::State,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> mouse::Interaction {
+        if cursor.is_over(bounds) {
+            mouse::Interaction::Pointer
+        } else {
+            mouse::Interaction::None
+        }
+    }
+}
+
+/// Renders a crisp, pixel-symmetric 4x MSAA `42x22px` capsule toggle switch filled with the
+/// active 2-color [`AccentGradient`] when ON and clean dark surface when OFF.
+#[must_use]
+pub fn pill_toggle<'a, Message: Clone + 'a>(
+    is_on: bool,
+    on_press: Message,
+    pal: AppPalette,
+) -> Element<'a, Message> {
+    pill_toggle_at(is_on, if is_on { 1.0 } else { 0.0 }, on_press, pal)
+}
+
+/// Renders [`pill_toggle`] with an explicit eased `thumb_pos` (`0.0` = OFF, `1.0` = ON).
+#[must_use]
+pub fn pill_toggle_at<'a, Message: Clone + 'a>(
+    is_on: bool,
+    thumb_pos: f32,
+    on_press: Message,
+    pal: AppPalette,
+) -> Element<'a, Message> {
+    iced::widget::button(
+        Canvas::new(PillToggleProgram {
+            is_on,
+            thumb_pos: if thumb_pos.is_finite() { thumb_pos } else { 0.0 },
+            pal,
+        })
+        .width(Length::Fixed(TOGGLE_W))
+        .height(Length::Fixed(TOGGLE_H)),
+    )
+    .width(Length::Fixed(TOGGLE_W))
+    .height(Length::Fixed(TOGGLE_H))
+    .padding(0)
+    .on_press(on_press)
+    .style(crate::theme::transparent_circle_button())
+    .into()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1226,5 +1937,18 @@ mod tests {
         assert!((preview.r - preview.g).abs() < 1e-4);
         assert!((preview.g - preview.b).abs() < 1e-4);
         assert!(preview.a > 0.16 && preview.a < 0.5);
+    }
+
+    #[test]
+    fn pill_toggle_thumb_insets_are_strictly_symmetric() {
+        let thumb_r = TOGGLE_THUMB_D * 0.5;
+        let cy = TOGGLE_H * 0.5;
+        let off_cx = TOGGLE_INSET + thumb_r;
+        let on_cx = TOGGLE_W - TOGGLE_INSET - thumb_r;
+        assert!((TOGGLE_INSET - 3.0).abs() < 1e-4);
+        assert!(((cy - thumb_r) - TOGGLE_INSET).abs() < 1e-4);
+        assert!(((TOGGLE_H - (cy + thumb_r)) - TOGGLE_INSET).abs() < 1e-4);
+        assert!(((off_cx - thumb_r) - TOGGLE_INSET).abs() < 1e-4);
+        assert!(((TOGGLE_W - (on_cx + thumb_r)) - TOGGLE_INSET).abs() < 1e-4);
     }
 }

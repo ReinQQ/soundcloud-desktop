@@ -5,7 +5,7 @@ use crate::http_source::{
     fetch_hls_init_segment, fetch_hls_media_playlist, AltBufferedSource, FetchLatch,
     HlsSegmentStream, ProgressiveSource,
 };
-use crate::output::{AudioSink, OutputHandle, OutputMetrics};
+use crate::output::{AudioSink, OutputHandle, OutputMetrics, VISUALIZER_BANDS};
 use crate::queue::{PlaybackQueue, RepeatMode, TrackInfo};
 use crate::resample::PcmResampler;
 use bytes::Bytes;
@@ -226,6 +226,13 @@ pub enum PlayerCommand {
         /// Starting track index.
         start_index: usize,
     },
+    /// Synchronizes a reordered or trimmed queue without restarting the currently playing track.
+    SyncQueue {
+        /// Updated queue tracks.
+        tracks: Vec<TrackInfo>,
+        /// Updated active track index.
+        current_index: usize,
+    },
     /// Advances to the next track in the queue.
     Next,
     /// Restarts the current track (if past 3s) or moves to the previous track.
@@ -314,6 +321,7 @@ struct AudioEngineInner {
     cmd_tx: mpsc::Sender<PlayerCommand>,
     event_tx: broadcast::Sender<PlayerEvent>,
     snapshot_rx: watch::Receiver<PlayerSnapshot>,
+    output_metrics: Arc<OutputMetrics>,
     play_seq: Arc<AtomicU64>,
     decoder_gen: Arc<AtomicU64>,
     root_cancel: CancellationToken,
@@ -343,12 +351,27 @@ impl AudioEngine {
         sc_client: SoundCloudClient,
         settings: Arc<RwLock<AppSettings>>,
     ) -> Result<Self, AudioError> {
-        let (initial_device, initial_volume) = settings
+        let (initial_device, initial_volume, eq_enabled, eq_bands_db, norm_enabled) = settings
             .read()
-            .map(|s| (s.audio_device.clone(), s.volume.clamp(0.0, 1.0)))
-            .unwrap_or((None, 1.0));
+            .map(|s| {
+                (
+                    s.audio_device.clone(),
+                    s.volume.clamp(0.0, 1.0),
+                    s.eq_enabled,
+                    s.eq_bands_db,
+                    s.volume_normalization,
+                )
+            })
+            .unwrap_or((None, 1.0, false, [0.0; 5], false));
 
-        let output = OutputHandle::open(initial_device, initial_volume)?;
+        let output = OutputHandle::open(
+            initial_device,
+            initial_volume,
+            eq_enabled,
+            eq_bands_db,
+            norm_enabled,
+        )?;
+        let output_metrics = output.metrics();
         let (cmd_tx, cmd_rx) = mpsc::channel(CMD_CHANNEL_CAP);
         let (event_tx, _) = broadcast::channel(EVENT_CHANNEL_CAP);
         let initial_snapshot = PlayerSnapshot {
@@ -400,6 +423,7 @@ impl AudioEngine {
                 cmd_tx,
                 event_tx,
                 snapshot_rx,
+                output_metrics,
                 play_seq,
                 decoder_gen,
                 root_cancel,
@@ -462,6 +486,25 @@ impl AudioEngine {
     #[must_use]
     pub fn snapshot(&self) -> PlayerSnapshot {
         self.inner.snapshot_rx.borrow().clone()
+    }
+
+    /// Updates the lock-free 5-band biquad EQ atomically without restarting playback.
+    pub fn set_eq(&self, enabled: bool, bands_db: [f32; 5]) {
+        self.inner.output_metrics.set_eq(enabled, bands_db);
+    }
+
+    /// Updates lock-free volume normalization atomically without restarting playback.
+    pub fn set_volume_normalization(&self, enabled: bool) {
+        self.inner
+            .output_metrics
+            .set_volume_normalization(enabled);
+    }
+
+    /// Returns the latest lock-free `VISUALIZER_BANDS` logarithmic PCM frequency band energies
+    /// (`0.0..=1.0`) directly from the active audio output tap (`[0.0; _]` when paused).
+    #[must_use]
+    pub fn visualizer_bands(&self) -> [f32; VISUALIZER_BANDS] {
+        self.inner.output_metrics.sample_visualizer_bands()
     }
 
     /// Returns the current monotonic `play_seq`.
@@ -699,6 +742,14 @@ impl EngineRunner {
                 } else {
                     self.stop_internal().await;
                 }
+            }
+            PlayerCommand::SyncQueue {
+                tracks,
+                current_index,
+            } => {
+                self.queue.sync_preserving_current(tracks, current_index);
+                self.emit_queue_changed();
+                self.publish_snapshot();
             }
             PlayerCommand::Next => {
                 let from_id = self.queue.current().map(|t| t.id);
@@ -944,6 +995,7 @@ impl EngineRunner {
         cancel: CancellationToken,
     ) {
         let sc_client = self.sc_client.clone();
+        let ytdlp = Arc::clone(&self.ytdlp);
         let sink = self.output.sink();
         let metrics = self.output.metrics();
         let rt = self.rt.clone();
@@ -964,8 +1016,8 @@ impl EngineRunner {
             .name(format!("sc-decoder-{seq}-{dec_gen}"))
             .spawn(move || {
                 run_decode_worker(
-                    rt, sc_client, sink, metrics, tx, play_seq, gen_counter, seq, dec_gen, track,
-                    stream, start_pos, auto_resume, cancel,
+                    rt, sc_client, ytdlp, sink, metrics, tx, play_seq, gen_counter, seq, dec_gen,
+                    track, stream, start_pos, auto_resume, cancel,
                 );
             });
 
@@ -1443,6 +1495,7 @@ impl EngineRunner {
 fn run_decode_worker(
     rt: Handle,
     sc_client: SoundCloudClient,
+    ytdlp: Arc<YtdlpResolver>,
     sink: AudioSink,
     metrics: Arc<OutputMetrics>,
     tx: mpsc::Sender<InternalMsg>,
@@ -1478,63 +1531,100 @@ fn run_decode_worker(
                 );
                 AltBufferedSource::from_bytes(b)
             } else {
-                let direct = rt.block_on(AltBufferedSource::fetch(
-                    &sc_client,
-                    &alt.url,
-                    &alt.http_headers,
-                    cancel.clone(),
-                    latch.clone(),
-                ));
-                let fetched = match direct {
-                    Ok(s) => s,
-                    Err(AudioError::Cancelled) => {
-                        send_worker_err(
-                            &tx,
-                            seq,
-                            dec_gen,
-                            AudioError::Cancelled,
-                            start_pos,
-                            &track,
-                            &is_stale,
-                        );
-                        return;
-                    }
-                    Err(direct_err) if !alt.video_id.is_empty() => {
-                        let (proxy_enabled, proxy_url) = sc_client.proxy_config_sync();
-                        tracing::info!(
-                            track_id = track.id,
-                            video_id = %alt.video_id,
-                            error = %direct_err,
-                            "direct alt audio fetch failed; retrying via yt-dlp pipe"
-                        );
-                        match rt.block_on(download_matched_video_audio(
-                            &alt.video_id,
-                            proxy_enabled,
-                            &proxy_url,
-                            &cancel,
-                        )) {
-                            Ok(bytes) => {
-                                tracing::info!(
-                                    track_id = track.id,
-                                    bytes = bytes.len(),
-                                    "yt-dlp piped audio ready for decode"
-                                );
-                                AltBufferedSource::from_bytes(Bytes::from(bytes))
-                            }
-                            Err(e) => {
-                                let ae = if cancel.is_cancelled() {
-                                    AudioError::Cancelled
-                                } else {
-                                    AudioError::Network(e.to_string())
-                                };
-                                send_worker_err(&tx, seq, dec_gen, ae, start_pos, &track, &is_stale);
-                                return;
-                            }
+                let (proxy_enabled, proxy_url) = sc_client.proxy_config_sync();
+                let prefer_pipe =
+                    !alt.video_id.is_empty() && ytdlp.should_prefer_pipe(proxy_enabled, &proxy_url);
+                let fetched = if prefer_pipe {
+                    tracing::info!(
+                        track_id = track.id,
+                        video_id = %alt.video_id,
+                        "skipping stalled direct alt fetch; starting via yt-dlp pipe"
+                    );
+                    match rt.block_on(download_matched_video_audio(
+                        &alt.video_id,
+                        proxy_enabled,
+                        &proxy_url,
+                        &cancel,
+                    )) {
+                        Ok(bytes) => {
+                            tracing::info!(
+                                track_id = track.id,
+                                bytes = bytes.len(),
+                                "yt-dlp piped audio ready for decode (fast path)"
+                            );
+                            AltBufferedSource::from_bytes(Bytes::from(bytes))
+                        }
+                        Err(e) => {
+                            let ae = if cancel.is_cancelled() {
+                                AudioError::Cancelled
+                            } else {
+                                AudioError::Network(e.to_string())
+                            };
+                            send_worker_err(&tx, seq, dec_gen, ae, start_pos, &track, &is_stale);
+                            return;
                         }
                     }
-                    Err(e) => {
-                        send_worker_err(&tx, seq, dec_gen, e, start_pos, &track, &is_stale);
-                        return;
+                } else {
+                    let direct = rt.block_on(AltBufferedSource::fetch(
+                        &sc_client,
+                        &alt.url,
+                        &alt.http_headers,
+                        cancel.clone(),
+                        latch.clone(),
+                    ));
+                    match direct {
+                        Ok(s) => s,
+                        Err(AudioError::Cancelled) => {
+                            send_worker_err(
+                                &tx,
+                                seq,
+                                dec_gen,
+                                AudioError::Cancelled,
+                                start_pos,
+                                &track,
+                                &is_stale,
+                            );
+                            return;
+                        }
+                        Err(direct_err) if !alt.video_id.is_empty() => {
+                            tracing::info!(
+                                track_id = track.id,
+                                video_id = %alt.video_id,
+                                error = %direct_err,
+                                "direct alt audio fetch failed; retrying via yt-dlp pipe"
+                            );
+                            match rt.block_on(download_matched_video_audio(
+                                &alt.video_id,
+                                proxy_enabled,
+                                &proxy_url,
+                                &cancel,
+                            )) {
+                                Ok(bytes) => {
+                                    ytdlp.mark_direct_stalled(proxy_enabled, &proxy_url);
+                                    tracing::info!(
+                                        track_id = track.id,
+                                        bytes = bytes.len(),
+                                        "yt-dlp piped audio ready for decode; cached pipe fast-path for active proxy"
+                                    );
+                                    AltBufferedSource::from_bytes(Bytes::from(bytes))
+                                }
+                                Err(e) => {
+                                    let ae = if cancel.is_cancelled() {
+                                        AudioError::Cancelled
+                                    } else {
+                                        AudioError::Network(e.to_string())
+                                    };
+                                    send_worker_err(
+                                        &tx, seq, dec_gen, ae, start_pos, &track, &is_stale,
+                                    );
+                                    return;
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            send_worker_err(&tx, seq, dec_gen, e, start_pos, &track, &is_stale);
+                            return;
+                        }
                     }
                 };
                 if !is_stale()

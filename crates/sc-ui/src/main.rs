@@ -4,7 +4,9 @@
 
 mod app;
 mod artwork;
+mod background;
 mod canvas_widgets;
+mod effects;
 mod icons;
 mod models;
 mod motion;

@@ -72,6 +72,76 @@ impl<V: Clone> WeightedLru<V> {
             self.total_bytes = self.total_bytes.saturating_sub(displaced_weight);
         }
     }
+
+    fn clear(&mut self) {
+        self.lru.clear();
+        self.total_bytes = 0;
+    }
+}
+
+/// Disk space breakdown across cached artwork, waveforms, and custom theme assets.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CacheUsage {
+    /// Bytes used by cached artwork images (`cache/images`).
+    pub images_bytes: u64,
+    /// Bytes used by cached waveform peaks (`cache/waveforms`).
+    pub waveforms_bytes: u64,
+    /// Bytes used by cached or custom theme assets (`cache/themes` and sibling `themes/`).
+    pub theme_assets_bytes: u64,
+    /// Total number of cached files across all categories.
+    pub file_count: usize,
+}
+
+impl CacheUsage {
+    /// Returns the combined disk usage across artwork, waveforms, and theme assets.
+    #[must_use]
+    pub const fn total_bytes(&self) -> u64 {
+        self.images_bytes
+            .saturating_add(self.waveforms_bytes)
+            .saturating_add(self.theme_assets_bytes)
+    }
+}
+
+/// Calculates disk usage across `cache_dir/images`, `cache_dir/waveforms`, `cache_dir/themes`,
+/// and an optional sibling `custom_themes_dir` without touching `settings.json` or `yt-dlp.exe`.
+#[must_use]
+pub fn calculate_cache_usage(cache_dir: &Path, custom_themes_dir: Option<&Path>) -> CacheUsage {
+    let (images_bytes, images_files) = dir_bytes_and_count(&cache_dir.join("images"));
+    let (waveforms_bytes, waveforms_files) = dir_bytes_and_count(&cache_dir.join("waveforms"));
+    let (cache_themes_bytes, cache_themes_files) = dir_bytes_and_count(&cache_dir.join("themes"));
+    let (custom_themes_bytes, custom_themes_files) = custom_themes_dir
+        .filter(|d| *d != cache_dir.join("themes"))
+        .map(dir_bytes_and_count)
+        .unwrap_or((0, 0));
+
+    CacheUsage {
+        images_bytes,
+        waveforms_bytes,
+        theme_assets_bytes: cache_themes_bytes.saturating_add(custom_themes_bytes),
+        file_count: images_files
+            .saturating_add(waveforms_files)
+            .saturating_add(cache_themes_files)
+            .saturating_add(custom_themes_files),
+    }
+}
+
+fn dir_bytes_and_count(dir: &Path) -> (u64, usize) {
+    let mut files = Vec::new();
+    if collect_cache_files(dir, &mut files).is_err() {
+        return (0, 0);
+    }
+    let bytes = files.iter().fold(0_u64, |acc, (_, len, _)| acc.saturating_add(*len));
+    (bytes, files.len())
+}
+
+fn remove_files_in_dir(dir: &Path) {
+    let mut files = Vec::new();
+    if collect_cache_files(dir, &mut files).is_err() {
+        return;
+    }
+    for (path, _, _) in files {
+        let _ = fs::remove_file(path);
+    }
 }
 
 /// Configuration for [`MediaCache`].
@@ -124,6 +194,52 @@ impl MediaCache {
             image_mem: Mutex::new(WeightedLru::new(config.max_mem_image_bytes, 512)),
             waveform_mem: Mutex::new(WeightedLru::new(config.max_mem_waveform_bytes, 512)),
         }
+    }
+
+    /// Returns the root cache directory on disk.
+    #[must_use]
+    pub fn disk_dir(&self) -> &Path {
+        &self.disk_dir
+    }
+
+    /// Computes disk usage across clearable caches (`cache/images`, `cache/waveforms`, and
+    /// `cache/themes` blur/thumbnail caches) asynchronously without counting user-uploaded
+    /// custom backgrounds in sibling `themes/`.
+    pub async fn calculate_usage(&self) -> CacheUsage {
+        let disk_dir = self.disk_dir.clone();
+        tokio::task::spawn_blocking(move || calculate_cache_usage(&disk_dir, None))
+            .await
+            .unwrap_or_default()
+    }
+
+    /// Clears in-memory and on-disk artwork, waveform, and regenerated theme blur/thumbnail
+    /// caches (`cache/themes/`) while strictly preserving `settings.json`, `bin/yt-dlp.exe`,
+    /// log files, and user-uploaded custom theme backgrounds in `%LOCALAPPDATA%\...\themes\`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScError::Io`] if the blocking cleanup task fails to join.
+    pub async fn clear_all(&self) -> Result<CacheUsage, ScError> {
+        if let Ok(mut guard) = self.image_mem.lock() {
+            guard.clear();
+        }
+        if let Ok(mut guard) = self.waveform_mem.lock() {
+            guard.clear();
+        }
+
+        let images_dir = self.images_dir.clone();
+        let waveforms_dir = self.waveforms_dir.clone();
+        let cache_themes_dir = self.disk_dir.join("themes");
+        let disk_dir = self.disk_dir.clone();
+
+        tokio::task::spawn_blocking(move || {
+            remove_files_in_dir(&images_dir);
+            remove_files_in_dir(&waveforms_dir);
+            remove_files_in_dir(&cache_themes_dir);
+            calculate_cache_usage(&disk_dir, None)
+        })
+        .await
+        .map_err(|e| ScError::Io(format!("cache clear task failed: {e}")))
     }
 
     /// Fetches artwork image bytes using memory cache, disk cache, and `sc_client`'s HTTP client.
@@ -425,5 +541,54 @@ mod tests {
         assert!(validate_fetch_url("https://wave.sndcdn.com/abc_m.json").is_ok());
         assert!(validate_fetch_url("file:///etc/passwd").is_err());
         assert!(validate_fetch_url("https://evil.example.com/image.png").is_err());
+    }
+
+    #[tokio::test]
+    async fn cache_usage_and_clear_preserve_settings_and_ytdlp() {
+        let app_root = unique_cache_dir("sc_core_cache_usage");
+        let cache_dir = app_root.join("cache");
+        let images_dir = cache_dir.join("images");
+        let waveforms_dir = cache_dir.join("waveforms");
+        let cache_themes_dir = cache_dir.join("themes");
+        let user_themes_dir = app_root.join("themes");
+        let bin_dir = app_root.join("bin");
+        let settings_file = app_root.join("settings.json");
+        let ytdlp_file = bin_dir.join("yt-dlp.exe");
+        let user_bg_file = user_themes_dir.join("custom_wallpaper.webp");
+
+        assert!(fs::create_dir_all(&images_dir).is_ok());
+        assert!(fs::create_dir_all(&waveforms_dir).is_ok());
+        assert!(fs::create_dir_all(&cache_themes_dir).is_ok());
+        assert!(fs::create_dir_all(&user_themes_dir).is_ok());
+        assert!(fs::create_dir_all(&bin_dir).is_ok());
+
+        assert!(fs::write(images_dir.join("cover1.bin"), vec![1u8; 400]).is_ok());
+        assert!(fs::write(waveforms_dir.join("wf1.v2.json"), vec![2u8; 150]).is_ok());
+        assert!(fs::write(cache_themes_dir.join("blur_thumb.bin"), vec![3u8; 250]).is_ok());
+        assert!(fs::write(&user_bg_file, vec![9u8; 512]).is_ok());
+        assert!(fs::write(&settings_file, b"{}").is_ok());
+        assert!(fs::write(&ytdlp_file, b"binary").is_ok());
+
+        let cache = MediaCache::new(MediaCacheConfig::with_root(app_root.clone()));
+        let usage = cache.calculate_usage().await;
+        assert_eq!(usage.images_bytes, 400);
+        assert_eq!(usage.waveforms_bytes, 150);
+        assert_eq!(usage.theme_assets_bytes, 250);
+        assert_eq!(usage.total_bytes(), 800);
+        assert_eq!(usage.file_count, 3);
+
+        let after = cache.clear_all().await;
+        assert!(after.is_ok());
+        if let Ok(rem) = after {
+            assert_eq!(rem.total_bytes(), 0);
+            assert_eq!(rem.file_count, 0);
+        }
+        // User-uploaded backgrounds, settings.json, and yt-dlp.exe MUST survive clear_all().
+        assert!(user_bg_file.exists());
+        assert!(settings_file.exists());
+        assert!(ytdlp_file.exists());
+        assert!(!cache_themes_dir.join("blur_thumb.bin").exists());
+
+        let _ = fs::remove_dir_all(&app_root);
     }
 }

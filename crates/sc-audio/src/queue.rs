@@ -107,6 +107,47 @@ impl PlaybackQueue {
         &self.tracks
     }
 
+    /// Moves the track at `from` to `to` while preserving the active track pin.
+    pub fn move_track(&mut self, from: usize, to: usize) -> bool {
+        if from >= self.tracks.len() || to >= self.tracks.len() || from == to {
+            return false;
+        }
+        let active_id = self.current().map(|t| t.id);
+        let item = self.tracks.remove(from);
+        self.tracks.insert(to, item);
+        let new_pin = active_id
+            .and_then(|id| self.tracks.iter().position(|t| t.id == id))
+            .or_else(|| self.current_track_index().map(|i| i.min(self.tracks.len() - 1)));
+        self.rebuild_order(new_pin);
+        true
+    }
+
+    /// Removes all tracks except the currently playing track without interrupting playback.
+    pub fn clear_upcoming(&mut self) -> bool {
+        let Some(curr) = self.current().cloned() else {
+            return false;
+        };
+        if self.tracks.len() <= 1 {
+            return false;
+        }
+        self.tracks = vec![curr];
+        self.order = vec![0];
+        self.cursor = Some(0);
+        true
+    }
+
+    /// Replaces the queue track list and active index without restarting the active stream.
+    pub fn sync_preserving_current(&mut self, tracks: Vec<TrackInfo>, current_index: usize) {
+        self.tracks = tracks;
+        if self.tracks.is_empty() {
+            self.order.clear();
+            self.cursor = None;
+            return;
+        }
+        let clamped = current_index.min(self.tracks.len() - 1);
+        self.rebuild_order(Some(clamped));
+    }
+
     /// Returns whether shuffle mode is enabled.
     #[must_use]
     pub const fn shuffle(&self) -> bool {
@@ -242,5 +283,24 @@ mod tests {
         q.set_shuffle(false);
         assert_eq!(q.current().map(|t| t.id), Some(4));
         assert_eq!(q.current_track_index(), Some(4));
+    }
+
+    #[test]
+    fn queue_reorder_and_clear_upcoming_keep_active_track_pinned() {
+        let mut q = PlaybackQueue::new();
+        let _ = q.set_tracks(sample_tracks(4), 1); // Active: Track 1
+        assert!(q.move_track(3, 1)); // Order now: [0, 3, 1, 2]
+        assert_eq!(q.current().map(|t| t.id), Some(1));
+        assert_eq!(q.current_track_index(), Some(2));
+        assert_eq!(
+            q.tracks().iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec![0, 3, 1, 2]
+        );
+
+        assert!(q.clear_upcoming());
+        assert_eq!(q.tracks().len(), 1);
+        assert_eq!(q.current().map(|t| t.id), Some(1));
+        assert_eq!(q.current_track_index(), Some(0));
+        assert!(!q.clear_upcoming());
     }
 }

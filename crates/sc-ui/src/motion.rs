@@ -9,30 +9,50 @@ use std::time::{Duration, Instant};
 const MAX_SPRING_DT: f32 = 0.05;
 const MAX_LIKE_POPS: usize = 8;
 
-/// Duration of the heart like bounce pop (`1.0 -> 1.24 -> 1.0`).
-pub const LIKE_POP_DURATION: Duration = Duration::from_millis(240);
+/// Duration of the heart like bounce pop (`1.0 -> 1.28 -> 0.92 -> 1.0`).
+pub const LIKE_POP_DURATION: Duration = Duration::from_millis(280);
 /// Duration of the waveform bar reveal when a new track's peaks arrive.
 pub const WAVEFORM_REVEAL_DURATION: Duration = Duration::from_millis(220);
 /// Duration of the waveform hover hairline/preview fade.
 pub const WAVEFORM_HOVER_DURATION: Duration = Duration::from_millis(120);
 /// Duration of left-sidebar active pill glide and tint crossfade.
 pub const SIDEBAR_GLIDE_DURATION: Duration = Duration::from_millis(180);
-/// Duration of route entrance settle and scrim fade.
+/// Duration of route entrance fade and upward slide (`6px -> 0`).
 pub const ROUTE_ENTER_DURATION: Duration = Duration::from_millis(180);
 /// Duration of sliding pill transitions on tabs and segmented controls.
 pub const TAB_SLIDE_DURATION: Duration = Duration::from_millis(160);
 /// Duration of the clipped right-hand queue drawer slide (`0 <-> 296px`).
-pub const QUEUE_SLIDE_DURATION: Duration = Duration::from_millis(200);
-/// Duration of modal backdrop fade and vertical card settle.
-pub const MODAL_ENTER_DURATION: Duration = Duration::from_millis(160);
+pub const QUEUE_SLIDE_DURATION: Duration = Duration::from_millis(210);
+/// Duration of modal backdrop fade and vertical card settle (open).
+pub const MODAL_ENTER_DURATION: Duration = Duration::from_millis(190);
+/// Duration of modal backdrop fade and vertical card exit (close).
+pub const MODAL_EXIT_DURATION: Duration = Duration::from_millis(160);
+/// Duration of floating popovers (EQ popover & account menu) open/close animation.
+pub const POPOVER_DURATION: Duration = Duration::from_millis(180);
+/// Duration of Compact Mini-Player enter/exit bounds & content transition.
+pub const MINI_PLAYER_DURATION: Duration = Duration::from_millis(210);
+/// Duration of `pill_toggle` thumb slide animation.
+pub const TOGGLE_SLIDE_DURATION: Duration = Duration::from_millis(160);
 /// Duration of bottom toast slide-up fade.
 pub const TOAST_ENTER_DURATION: Duration = Duration::from_millis(180);
 /// Duration of the circular play/pause crossfade and pulse.
 pub const PLAY_MORPH_DURATION: Duration = Duration::from_millis(160);
 /// Duration of shelf card hover scrim fade-in.
-pub const CARD_HOVER_IN_DURATION: Duration = Duration::from_millis(150);
+pub const CARD_HOVER_IN_DURATION: Duration = Duration::from_millis(170);
 /// Duration of shelf card hover scrim fade-out.
-pub const CARD_HOVER_OUT_DURATION: Duration = Duration::from_millis(130);
+pub const CARD_HOVER_OUT_DURATION: Duration = Duration::from_millis(150);
+/// Duration of smooth 2-color accent gradient interpolation on preset or cover change.
+pub const ACCENT_TRANSITION_DURATION: Duration = Duration::from_millis(420);
+
+/// Easing function used by [`Tween`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Easing {
+    /// Smooth cubic ease-out (`1 - (1 - t)^3`).
+    #[default]
+    OutCubic,
+    /// Snappy exponential ease-out resembling `cubic-bezier(0.16, 1, 0.3, 1)`.
+    OutExpo,
+}
 
 /// Clamps `t` to `[0.0, 1.0]`, replacing non-finite values with `0.0`.
 #[must_use]
@@ -51,10 +71,31 @@ pub fn ease_out_cubic(t: f32) -> f32 {
     1.0 - (1.0 - x).powi(3)
 }
 
+/// Snappy exponential ease-out curve resembling `cubic-bezier(0.16, 1, 0.3, 1)`,
+/// normalized so `f(0) = 0.0` and `f(1) = 1.0`.
+#[must_use]
+pub fn ease_out_expo(t: f32) -> f32 {
+    let x = clamp01(t);
+    if x <= 0.0 {
+        return 0.0;
+    }
+    if x >= 1.0 {
+        return 1.0;
+    }
+    let norm = 1.0 - 2.0_f32.powf(-10.0);
+    ((1.0 - 2.0_f32.powf(-10.0 * x)) / norm).clamp(0.0, 1.0)
+}
+
 /// Linearly interpolates between `a` and `b` using `t` clamped to `[0.0, 1.0]`.
 #[must_use]
 pub fn lerp(a: f32, b: f32, t: f32) -> f32 {
     let u = clamp01(t);
+    if u <= 0.0 {
+        return a;
+    }
+    if u >= 1.0 {
+        return b;
+    }
     a + (b - a) * u
 }
 
@@ -62,6 +103,12 @@ pub fn lerp(a: f32, b: f32, t: f32) -> f32 {
 #[must_use]
 pub fn lerp_color(a: Color, b: Color, t: f32) -> Color {
     let u = clamp01(t);
+    if u <= 0.0 {
+        return a;
+    }
+    if u >= 1.0 {
+        return b;
+    }
     Color::from_rgba(
         (a.r + (b.r - a.r) * u).clamp(0.0, 1.0),
         (a.g + (b.g - a.g) * u).clamp(0.0, 1.0),
@@ -70,22 +117,27 @@ pub fn lerp_color(a: Color, b: Color, t: f32) -> Color {
     )
 }
 
-/// Scale factor for the tactile heart pop (`1.0 -> 1.24 -> 1.0`) over normalized `progress`.
+/// Scale factor for the tactile heart pop (`1.0 -> 1.28 -> 0.92 -> 1.0`) over normalized `progress`.
 #[must_use]
 pub fn heart_pop_scale(progress: f32) -> f32 {
     let p = clamp01(progress);
     if p <= 0.0 || p >= 1.0 {
         return 1.0;
     }
-    // Fast rise peaking at ~36% of the 240ms arc, smooth cosine settle back to 1.0.
-    let wave = if p < 0.36 {
-        let u = p / 0.36;
-        ease_out_cubic(u)
+    // Three-phase tactile bounce: quick snap up to 1.28, subtle recoil to 0.92, soft settle to 1.0.
+    let s = if p < 0.30 {
+        let u = p / 0.30;
+        1.0 + 0.28 * ease_out_cubic(u)
+    } else if p < 0.66 {
+        let u = (p - 0.30) / 0.36;
+        let cos_w = 0.5 * (1.0 - (u * std::f32::consts::PI).cos());
+        1.28 - 0.36 * cos_w
     } else {
-        let u = (p - 0.36) / 0.64;
-        0.5 * (1.0 + (u * std::f32::consts::PI).cos())
+        let u = (p - 0.66) / 0.34;
+        let cos_w = 0.5 * (1.0 - (u * std::f32::consts::PI).cos());
+        0.92 + 0.08 * cos_w
     };
-    (1.0 + 0.24 * wave).clamp(1.0, 1.24)
+    s.clamp(0.92, 1.28)
 }
 
 /// Maps normalized waveform reveal progress `[0.0, 1.0]` to bar-height scale `[0.12, 1.0]`.
@@ -102,6 +154,7 @@ pub struct Tween {
     current: f32,
     started_at: Instant,
     duration: Duration,
+    easing: Easing,
     active: bool,
 }
 
@@ -116,12 +169,18 @@ impl Tween {
             current: v,
             started_at: Instant::now(),
             duration: Duration::ZERO,
+            easing: Easing::OutCubic,
             active: false,
         }
     }
 
-    /// Starts animating from the current interpolated value toward `target`.
+    /// Starts animating from the current interpolated value toward `target` using `OutCubic`.
     pub fn go(&mut self, target: f32, duration: Duration, now: Instant) {
+        self.go_eased(target, duration, Easing::OutCubic, now);
+    }
+
+    /// Starts animating from the current interpolated value toward `target` using `easing`.
+    pub fn go_eased(&mut self, target: f32, duration: Duration, easing: Easing, now: Instant) {
         let safe_target = if target.is_finite() { target } else { self.current };
         if (self.target - safe_target).abs() < 1e-4 && self.active {
             return;
@@ -130,6 +189,7 @@ impl Tween {
             self.start = safe_target;
             self.target = safe_target;
             self.current = safe_target;
+            self.easing = easing;
             return;
         }
         if duration.is_zero() {
@@ -140,11 +200,24 @@ impl Tween {
         self.target = safe_target;
         self.started_at = now;
         self.duration = duration;
+        self.easing = easing;
         self.active = true;
     }
 
-    /// Restarts unconditionally from `from` to `to` over `duration`.
+    /// Restarts unconditionally from `from` to `to` over `duration` using `OutCubic`.
     pub fn restart(&mut self, from: f32, to: f32, duration: Duration, now: Instant) {
+        self.restart_eased(from, to, duration, Easing::OutCubic, now);
+    }
+
+    /// Restarts unconditionally from `from` to `to` over `duration` using `easing`.
+    pub fn restart_eased(
+        &mut self,
+        from: f32,
+        to: f32,
+        duration: Duration,
+        easing: Easing,
+        now: Instant,
+    ) {
         let f = if from.is_finite() { from } else { 0.0 };
         let t = if to.is_finite() { to } else { f };
         if duration.is_zero() {
@@ -156,6 +229,7 @@ impl Tween {
         self.current = f;
         self.started_at = now;
         self.duration = duration;
+        self.easing = easing;
         self.active = true;
     }
 
@@ -192,7 +266,10 @@ impl Tween {
             self.snap(self.target);
             return false;
         }
-        let eased = ease_out_cubic(raw);
+        let eased = match self.easing {
+            Easing::OutCubic => ease_out_cubic(raw),
+            Easing::OutExpo => ease_out_expo(raw),
+        };
         let next = self.start + (self.target - self.start) * eased;
         self.current = if next.is_finite() { next } else { self.target };
         true
@@ -320,10 +397,22 @@ pub struct MotionState {
     pub route_enter: Tween,
     /// `0.0 <-> 1.0` queue drawer width factor (`0 <-> 296px`).
     pub queue_slide: Tween,
-    /// `0.0 -> 1.0` modal backdrop fade and vertical settle.
+    /// `0.0 <-> 1.0` modal backdrop fade and vertical settle (open & exit).
     pub modal_enter: Tween,
+    /// `0.0 <-> 1.0` EQ popover open/close slide and fade.
+    pub eq_popover: Tween,
+    /// `0.0 <-> 1.0` account dropdown menu open/close slide and fade.
+    pub account_menu: Tween,
+    /// `0.0 -> 1.0` Compact Mini-Player enter/exit eased progress.
+    pub mini_transition: Tween,
+    /// `0.0 -> 1.0` content crossfade reveal on Mini-Player / Full switch.
+    pub mini_reveal: Tween,
     /// `0.0 -> 1.0` toast slide-up fade.
     pub toast_enter: Tween,
+    /// Smooth `0.0 <-> 1.0` thumb positions for `pill_toggle` controls.
+    pub eq_toggle_pos: Tween,
+    /// Smooth `0.0 <-> 1.0` thumb position for Volume Normalization toggle.
+    pub norm_toggle_pos: Tween,
 
     // Waveforms
     /// `0.12 -> 1.0` dock waveform track-change reveal.
@@ -391,6 +480,11 @@ pub struct MotionState {
     // Optional spring available for velocity-preserving interactions / tests
     /// Smooth subtle spring driving playhead pulse boost (`0.0..=1.0`).
     pub playhead_spring: Spring,
+
+    // Unified 2-color accent gradient transition (`0 Hz` idle once settled)
+    accent_from: ([f32; 3], [f32; 3]),
+    accent_to: ([f32; 3], [f32; 3]),
+    accent_tween: Tween,
 }
 
 impl Default for MotionState {
@@ -408,8 +502,14 @@ impl MotionState {
             last_tick: None,
             route_enter: Tween::settled(1.0),
             queue_slide: Tween::settled(0.0),
-            modal_enter: Tween::settled(1.0),
+            modal_enter: Tween::settled(0.0),
+            eq_popover: Tween::settled(0.0),
+            account_menu: Tween::settled(0.0),
+            mini_transition: Tween::settled(1.0),
+            mini_reveal: Tween::settled(1.0),
             toast_enter: Tween::settled(1.0),
+            eq_toggle_pos: Tween::settled(0.0),
+            norm_toggle_pos: Tween::settled(0.0),
             dock_waveform_reveal: Tween::settled(1.0),
             detail_waveform_reveal: Tween::settled(1.0),
             dock_waveform_hover: Tween::settled(0.0),
@@ -438,6 +538,15 @@ impl MotionState {
             card_exit_key: None,
             card_exit_alpha: Tween::settled(0.0),
             playhead_spring: Spring::settled(0.0, 180.0, 22.0),
+            accent_from: (
+                [1.0, 55.0 / 255.0, 95.0 / 255.0],
+                [224.0 / 255.0, 30.0 / 255.0, 55.0 / 255.0],
+            ),
+            accent_to: (
+                [1.0, 55.0 / 255.0, 95.0 / 255.0],
+                [224.0 / 255.0, 30.0 / 255.0, 55.0 / 255.0],
+            ),
+            accent_tween: Tween::settled(1.0),
         }
     }
 
@@ -448,7 +557,13 @@ impl MotionState {
         self.route_enter.is_active()
             || self.queue_slide.is_active()
             || self.modal_enter.is_active()
+            || self.eq_popover.is_active()
+            || self.account_menu.is_active()
+            || self.mini_transition.is_active()
+            || self.mini_reveal.is_active()
             || self.toast_enter.is_active()
+            || self.eq_toggle_pos.is_active()
+            || self.norm_toggle_pos.is_active()
             || self.dock_waveform_reveal.is_active()
             || self.detail_waveform_reveal.is_active()
             || self.dock_waveform_hover.is_active()
@@ -471,6 +586,7 @@ impl MotionState {
             || self.card_enter_alpha.is_active()
             || self.card_exit_alpha.is_active()
             || self.playhead_spring.is_active()
+            || self.accent_tween.is_active()
     }
 
     /// Advances all active transitions to `now`.
@@ -485,7 +601,13 @@ impl MotionState {
         let _ = self.route_enter.step(now);
         let _ = self.queue_slide.step(now);
         let _ = self.modal_enter.step(now);
+        let _ = self.eq_popover.step(now);
+        let _ = self.account_menu.step(now);
+        let _ = self.mini_transition.step(now);
+        let _ = self.mini_reveal.step(now);
         let _ = self.toast_enter.step(now);
+        let _ = self.eq_toggle_pos.step(now);
+        let _ = self.norm_toggle_pos.step(now);
         let _ = self.dock_waveform_reveal.step(now);
         let _ = self.detail_waveform_reveal.step(now);
         let _ = self.dock_waveform_hover.step(now);
@@ -506,6 +628,7 @@ impl MotionState {
         let _ = self.repeat_tint.step(now);
         let _ = self.card_enter_alpha.step(now);
         let _ = self.card_exit_alpha.step(now);
+        let _ = self.accent_tween.step(now);
         if !self.card_exit_alpha.is_active() && self.card_exit_alpha.value() <= 0.001 {
             self.card_exit_key = None;
         }
@@ -538,7 +661,13 @@ impl MotionState {
         self.route_enter.settle();
         self.queue_slide.settle();
         self.modal_enter.settle();
+        self.eq_popover.settle();
+        self.account_menu.settle();
+        self.mini_transition.settle();
+        self.mini_reveal.settle();
         self.toast_enter.settle();
+        self.eq_toggle_pos.settle();
+        self.norm_toggle_pos.settle();
         self.dock_waveform_reveal.settle();
         self.detail_waveform_reveal.settle();
         self.dock_waveform_hover.settle();
@@ -567,27 +696,102 @@ impl MotionState {
             self.card_enter_key = None;
         }
         self.playhead_spring.snap(0.0);
+        self.accent_tween.settle();
     }
 
-    /// Starts the route entrance animation (`10px -> 0px` settle + scrim fade).
+    /// Immediately parks the active 2-color accent gradient at `(start, end)` with zero animation.
+    pub fn snap_accent(&mut self, start: [f32; 3], end: [f32; 3]) {
+        self.accent_from = (start, end);
+        self.accent_to = (start, end);
+        self.accent_tween.snap(1.0);
+    }
+
+    /// Smoothly transitions the active 2-color accent gradient toward `(start, end)` and stops
+    /// ticking once settled.
+    pub fn set_accent_target(&mut self, start: [f32; 3], end: [f32; 3], now: Instant) {
+        let delta = (self.accent_to.0[0] - start[0]).abs()
+            + (self.accent_to.0[1] - start[1]).abs()
+            + (self.accent_to.0[2] - start[2]).abs()
+            + (self.accent_to.1[0] - end[0]).abs()
+            + (self.accent_to.1[1] - end[1]).abs()
+            + (self.accent_to.1[2] - end[2]).abs();
+        if delta < 0.008 {
+            return;
+        }
+        self.accent_from = self.current_accent_rgb();
+        self.accent_to = (start, end);
+        self.accent_tween
+            .restart(0.0, 1.0, ACCENT_TRANSITION_DURATION, now);
+    }
+
+    /// Returns the currently interpolated `(start_rgb, end_rgb)` accent gradient pair.
+    #[must_use]
+    pub fn current_accent_rgb(&self) -> ([f32; 3], [f32; 3]) {
+        let from = crate::theme::AccentGradient::from_rgb_pair(self.accent_from.0, self.accent_from.1);
+        let to = crate::theme::AccentGradient::from_rgb_pair(self.accent_to.0, self.accent_to.1);
+        from.lerp(to, self.accent_tween.value()).to_rgb_pair()
+    }
+
+    /// Starts the route entrance animation (`6px -> 0px` upward slide + fade) with `OutExpo`.
     pub fn start_route_enter(&mut self, now: Instant) {
-        self.route_enter.restart(0.0, 1.0, ROUTE_ENTER_DURATION, now);
+        self.route_enter
+            .restart_eased(0.0, 1.0, ROUTE_ENTER_DURATION, Easing::OutExpo, now);
     }
 
-    /// Animates the queue drawer open (`true`) or closed (`false`).
+    /// Animates the queue drawer open (`true`) or closed (`false`) with `OutExpo`.
     pub fn set_queue_open(&mut self, open: bool, now: Instant) {
         self.queue_slide
-            .go(if open { 1.0 } else { 0.0 }, QUEUE_SLIDE_DURATION, now);
+            .go_eased(if open { 1.0 } else { 0.0 }, QUEUE_SLIDE_DURATION, Easing::OutExpo, now);
     }
 
-    /// Starts the modal entrance scrim fade and vertical settle.
+    /// Starts the modal entrance scrim fade and vertical settle with `OutExpo`.
     pub fn start_modal_enter(&mut self, now: Instant) {
-        self.modal_enter.restart(0.0, 1.0, MODAL_ENTER_DURATION, now);
+        self.modal_enter
+            .go_eased(1.0, MODAL_ENTER_DURATION, Easing::OutExpo, now);
     }
 
-    /// Starts the toast slide-up fade entrance.
+    /// Starts the modal exit scrim fade and vertical drop with `OutExpo`.
+    pub fn start_modal_exit(&mut self, now: Instant) {
+        self.modal_enter
+            .go_eased(0.0, MODAL_EXIT_DURATION, Easing::OutExpo, now);
+    }
+
+    /// Animates the bottom-dock EQ popover open (`true`) or closed (`false`).
+    pub fn set_eq_popover_open(&mut self, open: bool, now: Instant) {
+        self.eq_popover
+            .go_eased(if open { 1.0 } else { 0.0 }, POPOVER_DURATION, Easing::OutExpo, now);
+    }
+
+    /// Animates the titlebar account dropdown menu open (`true`) or closed (`false`).
+    pub fn set_account_menu_open(&mut self, open: bool, now: Instant) {
+        self.account_menu
+            .go_eased(if open { 1.0 } else { 0.0 }, POPOVER_DURATION, Easing::OutExpo, now);
+    }
+
+    /// Starts a Compact Mini-Player enter/exit window bounds & content crossfade transition.
+    pub fn start_mini_transition(&mut self, now: Instant) {
+        self.mini_transition
+            .restart_eased(0.0, 1.0, MINI_PLAYER_DURATION, Easing::OutExpo, now);
+        self.mini_reveal
+            .restart_eased(0.0, 1.0, MINI_PLAYER_DURATION, Easing::OutExpo, now);
+    }
+
+    /// Animates the EQ bypass toggle thumb position (`0.0 <-> 1.0`).
+    pub fn set_eq_toggle(&mut self, on: bool, now: Instant) {
+        self.eq_toggle_pos
+            .go_eased(if on { 1.0 } else { 0.0 }, TOGGLE_SLIDE_DURATION, Easing::OutExpo, now);
+    }
+
+    /// Animates the Volume Normalization toggle thumb position (`0.0 <-> 1.0`).
+    pub fn set_norm_toggle(&mut self, on: bool, now: Instant) {
+        self.norm_toggle_pos
+            .go_eased(if on { 1.0 } else { 0.0 }, TOGGLE_SLIDE_DURATION, Easing::OutExpo, now);
+    }
+
+    /// Starts the toast slide-up fade entrance with `OutExpo`.
     pub fn start_toast_enter(&mut self, now: Instant) {
-        self.toast_enter.restart(0.0, 1.0, TOAST_ENTER_DURATION, now);
+        self.toast_enter
+            .restart_eased(0.0, 1.0, TOAST_ENTER_DURATION, Easing::OutExpo, now);
     }
 
     /// Starts the `0.12 -> 1.0` bar reveal for dock or TrackDetail waveform.
@@ -774,6 +978,14 @@ mod tests {
         assert_eq!(ease_out_cubic(2.5), 1.0);
         assert_eq!(ease_out_cubic(f32::NAN), 0.0);
 
+        assert_eq!(ease_out_expo(-1.0), 0.0);
+        assert_eq!(ease_out_expo(0.0), 0.0);
+        assert_eq!(ease_out_expo(1.0), 1.0);
+        assert_eq!(ease_out_expo(3.0), 1.0);
+        assert_eq!(ease_out_expo(f32::NAN), 0.0);
+        // Expo curve reaches near-peak much faster than linear/cubic at t=0.5.
+        assert!(ease_out_expo(0.5) > 0.95 && ease_out_expo(0.5) < 1.0);
+
         let mid = ease_out_cubic(0.5);
         assert!((mid - 0.875).abs() < 1e-4);
 
@@ -787,12 +999,14 @@ mod tests {
 
         assert_eq!(heart_pop_scale(0.0), 1.0);
         assert_eq!(heart_pop_scale(1.0), 1.0);
-        let peak = heart_pop_scale(0.36);
-        assert!((peak - 1.24).abs() < 1e-3);
-        for i in 0..=40 {
-            let p = i as f32 / 40.0;
+        let peak = heart_pop_scale(0.30);
+        assert!((peak - 1.28).abs() < 1e-3);
+        let dip = heart_pop_scale(0.66);
+        assert!((dip - 0.92).abs() < 1e-3);
+        for i in 0..=50 {
+            let p = i as f32 / 50.0;
             let s = heart_pop_scale(p);
-            assert!(s.is_finite() && (1.0..=1.24).contains(&s));
+            assert!(s.is_finite() && (0.92..=1.28).contains(&s));
         }
 
         let c = lerp_color(Color::BLACK, Color::WHITE, 0.5);
@@ -832,16 +1046,56 @@ mod tests {
         assert!(motion.route_enter.value().is_finite());
         assert!(motion.queue_slide.value() > 0.0 && motion.queue_slide.value() < 1.0);
         let (scale, ring) = motion.like_pop_state(42);
-        assert!(scale > 1.0 && scale <= 1.24);
+        assert!(scale > 1.0 && scale <= 1.28);
         assert!(ring.is_some());
 
-        // Past longest duration (240ms) with is_playing=false: strictly settled -> 0 Hz clock!
-        motion.step(t0 + Duration::from_millis(320), false, 0.0);
+        // Past longest duration (280ms) with is_playing=false: strictly settled -> 0 Hz clock!
+        motion.step(t0 + Duration::from_millis(340), false, 0.0);
         assert!(!motion.has_active());
         assert_eq!(motion.queue_slide.value(), 1.0);
         assert_eq!(motion.route_enter.value(), 1.0);
         assert_eq!(motion.dock_waveform_reveal.value(), 1.0);
         assert_eq!(motion.like_pop_state(42), (1.0, None));
+    }
+
+    #[test]
+    fn popovers_modal_exit_and_mini_transition_retarget_and_settle_zero_hz() {
+        let mut motion = MotionState::new();
+        let t0 = Instant::now();
+
+        motion.set_eq_popover_open(true, t0);
+        motion.set_account_menu_open(true, t0);
+        motion.start_modal_enter(t0);
+        motion.start_mini_transition(t0);
+        motion.set_eq_toggle(true, t0);
+        motion.set_norm_toggle(true, t0);
+        assert!(motion.has_active());
+
+        // Rapid mid-flight reversal cleanly retargets from current interpolated position.
+        let t1 = t0 + Duration::from_millis(60);
+        motion.step(t1, false, 0.0);
+        let eq_mid = motion.eq_popover.value();
+        assert!(eq_mid > 0.0 && eq_mid < 1.0);
+        assert!(motion.eq_toggle_pos.value() > 0.0 && motion.eq_toggle_pos.value() < 1.0);
+
+        motion.set_eq_popover_open(false, t1);
+        motion.set_account_menu_open(false, t1);
+        motion.start_modal_exit(t1);
+        motion.start_mini_transition(t1);
+        motion.set_eq_toggle(false, t1);
+        motion.set_norm_toggle(false, t1);
+        assert!(motion.has_active());
+
+        // Once settled past MINI_PLAYER_DURATION, everything hits exact target and 0 Hz idle.
+        let t2 = t1 + MINI_PLAYER_DURATION + Duration::from_millis(20);
+        motion.step(t2, false, 0.0);
+        assert!(!motion.has_active());
+        assert_eq!(motion.eq_popover.value(), 0.0);
+        assert_eq!(motion.account_menu.value(), 0.0);
+        assert_eq!(motion.modal_enter.value(), 0.0);
+        assert_eq!(motion.mini_transition.value(), 1.0);
+        assert_eq!(motion.eq_toggle_pos.value(), 0.0);
+        assert_eq!(motion.norm_toggle_pos.value(), 0.0);
     }
 
     #[test]
@@ -890,5 +1144,27 @@ mod tests {
         assert_eq!(motion.sidebar_top_y.value(), top_y(2));
         assert!(motion.sidebar_top_alpha.is_active());
         assert_eq!(motion.sidebar_top_alpha.value(), 0.0);
+    }
+
+    #[test]
+    fn accent_gradient_transition_interpolates_and_settles_to_zero_hz() {
+        let mut motion = MotionState::new();
+        let t0 = Instant::now();
+        motion.snap_accent([1.0, 0.0, 0.0], [0.8, 0.0, 0.0]);
+        assert!(!motion.has_active());
+
+        motion.set_accent_target([0.0, 0.5, 1.0], [0.2, 0.8, 1.0], t0);
+        assert!(motion.has_active());
+
+        motion.step(t0 + Duration::from_millis(120), false, 0.0);
+        let (mid_s, mid_e) = motion.current_accent_rgb();
+        assert!(mid_s[0] > 0.0 && mid_s[0] < 1.0);
+        assert!(mid_e[2] > 0.0 && mid_e[2] < 1.0);
+
+        motion.step(t0 + ACCENT_TRANSITION_DURATION + Duration::from_millis(20), false, 0.0);
+        assert!(!motion.has_active());
+        let (fin_s, fin_e) = motion.current_accent_rgb();
+        assert!((fin_s[2] - 1.0).abs() < 1e-4);
+        assert!((fin_e[1] - 0.8).abs() < 1e-4);
     }
 }

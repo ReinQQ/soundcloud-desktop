@@ -353,6 +353,27 @@ fn cleanup_local_data_dir(local_data_dir: &Path, now: SystemTime, report: &mut C
         remove_file_safe(&yt_tmp, true, now, report);
     }
 
+    let staging_root = local_data_dir.join("update-staging");
+    if let Ok(st_meta) = fs::symlink_metadata(&staging_root)
+        && !is_symlink_or_reparse(&st_meta)
+        && st_meta.is_dir()
+        && let Ok(entries) = fs::read_dir(&staging_root)
+    {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if let Ok(m) = fs::symlink_metadata(&p)
+                && !is_symlink_or_reparse(&m)
+                && is_stale_enough(&m, STALE_TEMP_MIN_AGE, now)
+            {
+                if m.is_dir() {
+                    let _ = remove_dir_safe(&p, 0, report);
+                } else {
+                    remove_file_safe(&p, true, now, report);
+                }
+            }
+        }
+    }
+
     let wf_dir = local_data_dir.join("cache").join("waveforms");
     if let Ok(wf_meta) = fs::symlink_metadata(&wf_dir)
         && !is_symlink_or_reparse(&wf_meta)

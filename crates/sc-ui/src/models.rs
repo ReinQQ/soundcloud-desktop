@@ -935,6 +935,24 @@ pub fn format_duration(dur: Duration) -> String {
     }
 }
 
+/// Formats a byte count concisely (`0 B`, `420 KB`, `14.2 MB`, `1.25 GB`).
+#[must_use]
+pub fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.0} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 /// Computes a muted dominant accent RGB color from decoded RGBA artwork pixels.
 #[must_use]
 pub fn extract_muted_accent_rgb(rgba: &[u8]) -> [f32; 3] {
@@ -982,6 +1000,162 @@ pub fn extract_muted_accent_rgb(rgba: &[u8]) -> [f32; 3] {
     ]
 }
 
+fn rgb_to_hsl(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let l = 0.5 * (max + min);
+    let d = max - min;
+    if d <= 1e-5 {
+        return (0.0, 0.0, l);
+    }
+    let s = d / (1.0 - (2.0 * l - 1.0).abs()).max(1e-5);
+    let h = if (max - r).abs() < 1e-5 {
+        60.0 * (((g - b) / d).rem_euclid(6.0))
+    } else if (max - g).abs() < 1e-5 {
+        60.0 * (((b - r) / d) + 2.0)
+    } else {
+        60.0 * (((r - g) / d) + 4.0)
+    };
+    (h.rem_euclid(360.0), s.clamp(0.0, 1.0), l.clamp(0.0, 1.0))
+}
+
+fn hsl_to_rgb(h: f32, s: f32, l: f32) -> [f32; 3] {
+    let h = h.rem_euclid(360.0);
+    let s = s.clamp(0.0, 1.0);
+    let l = l.clamp(0.0, 1.0);
+    let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
+    let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
+    let m = l - c * 0.5;
+    let (r1, g1, b1) = if h < 60.0 {
+        (c, x, 0.0)
+    } else if h < 120.0 {
+        (x, c, 0.0)
+    } else if h < 180.0 {
+        (0.0, c, x)
+    } else if h < 240.0 {
+        (0.0, x, c)
+    } else if h < 300.0 {
+        (x, 0.0, c)
+    } else {
+        (c, 0.0, x)
+    };
+    [
+        (r1 + m).clamp(0.0, 1.0),
+        (g1 + m).clamp(0.0, 1.0),
+        (b1 + m).clamp(0.0, 1.0),
+    ]
+}
+
+fn hue_distance_deg(a: f32, b: f32) -> f32 {
+    let diff = (a - b).abs().rem_euclid(360.0);
+    diff.min(360.0 - diff)
+}
+
+fn tune_cover_stop(rgb: [f32; 3], light_min: f32, light_max: f32, sat_min: f32) -> [f32; 3] {
+    let (h, s, l) = rgb_to_hsl(rgb[0], rgb[1], rgb[2]);
+    if s < 0.09 {
+        return hsl_to_rgb(220.0, 0.14, l.clamp(0.62, 0.78));
+    }
+    hsl_to_rgb(h, s.clamp(sat_min, 0.90), l.clamp(light_min, light_max))
+}
+
+/// Extracts a high-contrast, tasteful 2-color gradient `(start_rgb, end_rgb)` from decoded RGBA
+/// track artwork pixels using lightweight downsampled hue-bucket quantization.
+///
+/// Guarantees readable luminance/saturation against AMOLED (`#000000`) and Dark Gray (`#131316`).
+#[must_use]
+pub fn extract_cover_gradient(rgba: &[u8]) -> ([f32; 3], [f32; 3]) {
+    const FALLBACK: ([f32; 3], [f32; 3]) = (
+        [1.0, 55.0 / 255.0, 95.0 / 255.0],
+        [224.0 / 255.0, 30.0 / 255.0, 55.0 / 255.0],
+    );
+    let pixels = rgba.as_chunks::<4>().0;
+    if pixels.is_empty() {
+        return FALLBACK;
+    }
+
+    // Target ~768 sampled pixels regardless of artwork dimensions.
+    let stride = (pixels.len() / 768).max(1);
+    let mut hue_bins = [(0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64); 12];
+    let mut neutral_sum = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+
+    for px in pixels.iter().step_by(stride) {
+        if px[3] < 128 {
+            continue;
+        }
+        let r = f32::from(px[0]) / 255.0;
+        let g = f32::from(px[1]) / 255.0;
+        let b = f32::from(px[2]) / 255.0;
+        let (h, s, l) = rgb_to_hsl(r, g, b);
+        if s < 0.12 || !(0.06..=0.95).contains(&l) {
+            let nw = (1.0 - (l - 0.5).abs()).max(0.1) as f64;
+            neutral_sum.0 += f64::from(r) * nw;
+            neutral_sum.1 += f64::from(g) * nw;
+            neutral_sum.2 += f64::from(b) * nw;
+            neutral_sum.3 += nw;
+            continue;
+        }
+        let bin = ((h / 30.0).floor() as usize).min(11);
+        let mid_bonus = (1.0 - (l - 0.52).abs() * 1.4).max(0.18);
+        let weight = f64::from((0.25 + s * 2.2) * mid_bonus);
+        hue_bins[bin].0 += f64::from(r) * weight;
+        hue_bins[bin].1 += f64::from(g) * weight;
+        hue_bins[bin].2 += f64::from(b) * weight;
+        hue_bins[bin].3 += weight;
+    }
+
+    let mut ranked: Vec<(f64, [f32; 3], f32)> = hue_bins
+        .iter()
+        .filter(|b| b.3 > 0.0)
+        .map(|&(rs, gs, bs, w)| {
+            let rgb = [(rs / w) as f32, (gs / w) as f32, (bs / w) as f32];
+            let (h, _, _) = rgb_to_hsl(rgb[0], rgb[1], rgb[2]);
+            (w, rgb, h)
+        })
+        .collect();
+    ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
+
+    let Some(&(top_w, primary_raw, primary_h)) = ranked.first() else {
+        if neutral_sum.3 > 0.0 {
+            let avg = [
+                (neutral_sum.0 / neutral_sum.3) as f32,
+                (neutral_sum.1 / neutral_sum.3) as f32,
+                (neutral_sum.2 / neutral_sum.3) as f32,
+            ];
+            let (_, _, l) = rgb_to_hsl(avg[0], avg[1], avg[2]);
+            let base_l = l.clamp(0.58, 0.76);
+            return (
+                hsl_to_rgb(215.0, 0.16, (base_l + 0.08).min(0.84)),
+                hsl_to_rgb(235.0, 0.22, (base_l - 0.10).max(0.46)),
+            );
+        }
+        return FALLBACK;
+    };
+
+    let start = tune_cover_stop(primary_raw, 0.54, 0.70, 0.58);
+
+    // Prefer a distinct secondary hue (>= 36 deg apart) with meaningful visual presence.
+    let secondary_opt = ranked
+        .iter()
+        .skip(1)
+        .find(|&&(w, _, h)| w >= top_w * 0.14 && hue_distance_deg(primary_h, h) >= 36.0)
+        .map(|&(_, rgb, _)| tune_cover_stop(rgb, 0.46, 0.64, 0.54));
+
+    let end = match secondary_opt {
+        Some(sec) => sec,
+        None => {
+            let (h, s, l) = rgb_to_hsl(start[0], start[1], start[2]);
+            hsl_to_rgb(
+                (h + 28.0).rem_euclid(360.0),
+                (s * 0.94).clamp(0.50, 0.88),
+                (l - 0.10).clamp(0.44, 0.62),
+            )
+        }
+    };
+
+    (start, end)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -999,6 +1173,37 @@ mod tests {
         let [r, g, b] = extract_muted_accent_rgb(&pixels);
         assert!(r > g && r > b);
         assert!((0.05..=0.85).contains(&r));
+    }
+
+    #[test]
+    fn extract_cover_gradient_produces_distinct_contrast_safe_stops() {
+        // Two-tone cover: electric blue + warm orange halves.
+        let mut two_tone = Vec::with_capacity(512 * 4);
+        for _ in 0..300 {
+            two_tone.extend_from_slice(&[35, 130, 240, 255]);
+        }
+        for _ in 0..212 {
+            two_tone.extend_from_slice(&[255, 110, 20, 255]);
+        }
+        let (start, end) = extract_cover_gradient(&two_tone);
+        assert!(start[2] > start[0]); // blue dominant start
+        assert!(end[0] > end[2]); // orange secondary end
+
+        // Very dark monochromatic cover must still lift to legible lightness on AMOLED.
+        let dark = [15u8, 12, 22, 255].repeat(256);
+        let (ds, de) = extract_cover_gradient(&dark);
+        let (_, _, ls) = rgb_to_hsl(ds[0], ds[1], ds[2]);
+        let (_, _, le) = rgb_to_hsl(de[0], de[1], de[2]);
+        assert!(ls >= 0.45 && le >= 0.42);
+
+        // Empty artwork falls back cleanly without NaN.
+        let (fs, fe) = extract_cover_gradient(&[]);
+        assert!(fs.iter().all(|v| v.is_finite()));
+        assert!(fe.iter().all(|v| v.is_finite()));
+
+        assert_eq!(format_bytes(0), "0 B");
+        assert_eq!(format_bytes(2048), "2 KB");
+        assert_eq!(format_bytes(15 * 1024 * 1024), "15.0 MB");
     }
 
     #[test]

@@ -1,4 +1,4 @@
-# SoundCloud Desktop (`v0.3.1`)
+# SoundCloud Desktop (`v0.3.2`)
 
 Pure native Rust desktop client for SoundCloud built with `iced 0.14.0` (`wgpu`), `symphonia`, `cpal`, and `reqwest` — **zero WebView2** and **zero Node.js runtime**.
 
@@ -8,15 +8,16 @@ Pure native Rust desktop client for SoundCloud built with `iced 0.14.0` (`wgpu`)
 - **`crates/sc-audio`**: Low-latency pure-Rust audio engine using `symphonia` (`mp3`, `aac`, `isomp4`, `opt-simd`), `cpal`, and lock-free `ringbuf`. Supports Progressive MP3, HLS MP3, and HLS fMP4/AAC with bounded `.m3u8` parsing, lookahead prefetch, accurate seeking, expired signed-URL recovery, `AltBufferedSource` instant in-memory seeking for `ALT` tracks, and zero-CPU pause gating.
 - **`crates/sc-ui`**: Frameless native desktop GUI (`soundcloud-desktop.exe`) using `iced 0.14.0` (`wgpu` default, optional `renderer-tiny-skia`), embedded `Unbounded` + `JetBrains Mono` fonts, tiered LRU artwork caching (`96` / `256` / `500` px), GPU `canvas` waveform scrubber with comment pins, ambient cover glow, native Windows 11 DWM rounded corners & themed border, Windows SMTC (`souvlaki`), and system tray (`tray-icon`).
 
-## Features (`v0.3.1`)
+## Features (`v0.3.2`)
 
-- **Themes, Typography & Motion:** True `#000000` **`AMOLED`** (including modals, popovers, toasts, and queue drawer) and **`Dark Gray`** themes, `Unbounded` + `JetBrains Mono` typography, smooth gated motion animations that drop to **0 Hz / ~0% idle CPU** when paused, settled, or hidden in tray, and native Windows 11 DWM rounded corners with a theme-matched border.
-- **Playback & Queue:** Progressive MP3, HLS MP3, and HLS fMP4/AAC playback, shuffle/repeat, volume & mute, output device selection (`cpal`), interactive audio-reactive waveform scrubber, and clipped slide-out Queue Drawer.
+- **Themes, Gradient Palettes & Custom Backgrounds:** True `#000000` **`AMOLED`** and **`Dark Gray`** base surfaces with unified 2-color **`AccentGradient`** themes (**SoundCloud Media Kit** palettes, Coral-Red default, and **`Adaptive Cover Glow`** extracted from track artwork), dynamic header logo + Windows taskbar/window/tray icons matching the active gradient, custom `PNG`/`JPG`/`WebP` and animated `GIF`/`WebP` backgrounds (bounded memory/frame caps, one-shot blur, dim scrim, panel opacity, and optional ambient glow), and a passthrough 6-pointed crystalline **Snow** overlay defaulting to **`Light`**.
+- **Motion & Mini-Player:** Smooth eased route, modal, drawer, popover, toggle, and card-hover transitions plus a compact always-on-top **`Mini-Player`** (`Ctrl+M`, smooth animated window bounds with work-area clamping and full restoration) — all keeping strict **0 Hz / ~0% idle CPU** when paused, settled, minimized, or hidden in tray.
+- **Playback, Equalizer, Visualizer & Queue:** Progressive MP3, HLS MP3, and HLS fMP4/AAC playback, lock-free post-DSP **5-band biquad EQ** popover (`E` in the player dock) with presets & **Volume Normalization**, live PCM audio visualizer (`Minimal Bars` / `Player Glow`), shuffle/repeat, output device selection (`cpal`), interactive waveform scrubber, and upgraded **Queue & History** drawer (`Up Next` reordering, `History`, and **Save Queue as Playlist**).
 - **Navigation & Views:** `Home` discover shelves (with cover hydration for stub playlists), paginated `Feed`, `Library` (`Likes` / `Playlists`), `Search` (`Ctrl+K`) with `Tracks` / `Playlists` / `Artists` tabs, `CollectionDetailView` (`Play All` / `Shuffle`), `TrackDetailView` (stats, tags, waveform comment pins, comment composer), and `ProfileView` (`Follow / Following`, inline `Edit Profile` with local avatar/banner picker).
-- **Navigation History & Shortcuts:** `Back`/`Forward` (`XButton1`/`XButton2`, `Alt+Left`/`Alt+Right`), `Ctrl+K` (Search), `Ctrl+,` (Settings), `Space` (Play/Pause when unfocused), `Left`/`Right` (seek ±5s), `Up`/`Down` (volume ±5%), `Esc` (close overlay).
+- **Shortcuts & Global Hotkeys:** `?` shortcuts cheatsheet, `Back`/`Forward` (`XButton1`/`XButton2`, `Alt+Left`/`Alt+Right`), `Ctrl+K` (Search), `Ctrl+,` (Settings with search filter & Cache Manager), `Ctrl+M` (Mini-Player), `Q` (Queue), `E` (Equalizer popover), `Space` (Play/Pause), `Left`/`Right` (seek ±5s), `Up`/`Down` (volume ±5%), `Esc` (close overlay), plus toggleable Windows **Global Hotkeys** (`Ctrl+Alt+Space`/`←`/`→`/`L`).
 - **Playlists:** Add tracks from any view, queue, or player dock; search filter, already-included checkmarks, and inline `+ New Playlist` creation.
-- **Multi-Protocol Proxy & Privacy:** `HTTP`, `HTTPS`, `SOCKS4`/`SOCKS4A`, `SOCKS5`/`SOCKS5H` proxy routing (including special characters in passwords) with live 3-step `Test Proxy` verification, hot reload without restart, credential redaction across UI/logs, and a capped rotating redacted log file at `%LOCALAPPDATA%\io.github.reinqq.soundcloud\app.log`.
-- **Desktop Integrations & Upgrade Cleanup:** Discord Rich Presence (`ActivityType::Listening`, clears immediately on pause/stop/exit), Windows SMTC media keys, minimize-to-tray close interception with clean `Quit` teardown, GitHub Releases update indicator, and automatic safe cleanup of legacy v0.1.x–v0.2.x WebView2/Widevine/staging files on startup (preserving `settings.json`, `yt-dlp.exe`, `app.log`, and `.v2.json` caches).
+- **Multi-Protocol Proxy & Privacy:** `HTTP`, `HTTPS`, `SOCKS4`/`SOCKS4A`, `SOCKS5`/`SOCKS5H` proxy routing (including special characters in passwords) with live 3-step `Test Proxy` verification, automatic `datadome` `Set-Cookie` rotation, proxy-scoped fast `ALT` (`yt-dlp`) start, hot reload without restart, credential redaction across UI/logs, and a capped rotating redacted log file at `%LOCALAPPDATA%\io.github.reinqq.soundcloud\app.log`.
+- **Desktop Integrations & Verified Self-Updater:** Discord Rich Presence (`ActivityType::Listening`, clears immediately on pause/stop/exit), Windows SMTC media keys, minimize-to-tray close interception with clean `Quit` teardown, **1-click SHA-256-verified self-updater** (`Update Now` verifying GitHub Release `SHA256SUMS.txt` before atomic swap-and-relaunch), and automatic safe cleanup of legacy v0.1.x–v0.2.x files on startup.
 
 ## Authentication (`oauth_token`)
 
@@ -50,7 +51,7 @@ cargo build --release -p sc-ui --locked
 
 Output binary: `target/release/soundcloud-desktop.exe`.
 
-Tagging `v*` (e.g. `v0.3.1`) triggers [`.github/workflows/release.yml`](.github/workflows/release.yml) to lint, test, build the Windows x64 binary, fetch and SHA-256-verify official `yt-dlp.exe`, package the portable `.zip` archive, generate `SHA256SUMS.txt`, and publish the GitHub Release.
+Tagging `v*` (e.g. `v0.3.2`) triggers [`.github/workflows/release.yml`](.github/workflows/release.yml) to lint, test, build the Windows x64 binary, fetch and SHA-256-verify official `yt-dlp.exe`, package the portable `.zip` archive, generate `SHA256SUMS.txt`, and publish the GitHub Release.
 
 ## License
 

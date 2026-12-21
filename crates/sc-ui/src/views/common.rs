@@ -100,6 +100,13 @@ pub fn stage_scrollable<'a>(content: impl Into<Element<'a, Message>>, pal: AppPa
         .width(Length::Fill)
         .height(Length::Fill)
         .style(theme::subtle_scrollable(pal));
+    if pal.has_backdrop {
+        return container(scroller)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .clip(true)
+            .into();
+    }
     let fade = container(bottom_fade_scrim(pal.canvas, 24.0))
         .width(Length::Fill)
         .height(Length::Fill)
@@ -204,17 +211,19 @@ pub fn shelf_card<'a>(
     };
 
     let card_body: Element<'a, Message> = if overlay_alpha > 0.01 {
-        let overlay_icon = if is_active_track && is_playing {
-            icons::pause(20.0, Color::WHITE).opacity(overlay_alpha)
-        } else {
-            icons::play(20.0, Color::WHITE).opacity(overlay_alpha)
-        };
         let overlay_msg = if is_active_track {
             Message::TogglePlayPause
         } else {
             play_action.clone()
         };
         let alpha = overlay_alpha;
+        let icon_size = 16.0 + 4.0 * alpha;
+        let lift_top = (1.0 - alpha) * 4.0;
+        let overlay_icon = if is_active_track && is_playing {
+            icons::pause(icon_size, Color::WHITE).opacity(alpha)
+        } else {
+            icons::play(icon_size, Color::WHITE).opacity(alpha)
+        };
         let play_circle = button(
             container(overlay_icon)
                 .width(Length::Fixed(38.0))
@@ -227,9 +236,22 @@ pub fn shelf_card<'a>(
         .padding(0)
         .on_press(overlay_msg)
         .style(move |_theme, status| {
-            let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
-            let bg_a = if hovered { 0.94 } else { 0.82 } * alpha;
-            let bd_a = if hovered { 0.30 } else { 0.18 } * alpha;
+            let hovered = matches!(status, button::Status::Hovered);
+            let pressed = matches!(status, button::Status::Pressed);
+            let bg_a = if pressed {
+                0.98
+            } else if hovered {
+                0.94
+            } else {
+                0.82
+            } * alpha;
+            let bd_a = if pressed {
+                0.38
+            } else if hovered {
+                0.30
+            } else {
+                0.18
+            } * alpha;
             button::Style {
                 background: Some(Color::from_rgba(18.0 / 255.0, 18.0 / 255.0, 22.0 / 255.0, bg_a).into()),
                 text_color: Color::from_rgba(1.0, 1.0, 1.0, alpha),
@@ -239,9 +261,9 @@ pub fn shelf_card<'a>(
                     radius: 999.0.into(),
                 },
                 shadow: iced::Shadow {
-                    color: Color::from_rgba(0.0, 0.0, 0.0, 0.38 * alpha),
-                    offset: iced::Vector::new(0.0, 4.0),
-                    blur_radius: 12.0,
+                    color: Color::from_rgba(0.0, 0.0, 0.0, if pressed { 0.24 } else { 0.38 } * alpha),
+                    offset: iced::Vector::new(0.0, if pressed { 2.0 } else { 4.0 }),
+                    blur_radius: if pressed { 7.0 } else { 12.0 },
                 },
                 ..Default::default()
             }
@@ -249,6 +271,12 @@ pub fn shelf_card<'a>(
         let scrim = container(play_circle)
             .width(Length::Fixed(COVER))
             .height(Length::Fixed(COVER))
+            .padding(Padding {
+                top: lift_top,
+                right: 0.0,
+                bottom: 0.0,
+                left: 0.0,
+            })
             .center_x(Length::Fixed(COVER))
             .center_y(Length::Fixed(COVER))
             .style(move |_| container::Style {
@@ -416,7 +444,7 @@ pub fn track_row<'a>(
     let artist_text = truncate_ellipsis(&track.artist, 36);
 
     let title_color = if is_active {
-        pal.accent
+        pal.accent_text
     } else {
         pal.text_primary
     };
@@ -499,12 +527,26 @@ pub fn track_row<'a>(
     .on_press(play_msg)
     .style(theme::ghost_button(pal, 8.0));
 
+    // Lift right-side action icons and duration ink on the active accent-tinted row so they stay
+    // crisp and legible across all Media Kit and Adaptive Cover Glow gradient presets.
+    let active_action_ink = if is_active {
+        Color::from_rgba(
+            pal.text_primary.r,
+            pal.text_primary.g,
+            pal.text_primary.b,
+            0.88,
+        )
+    } else {
+        pal.text_muted
+    };
+
     let (like_scale, like_ring) = motion.like_pop_state(track.id);
     let like_btn = button(animated_heart_icon(
         27.0,
         15.0,
         is_liked,
-        if is_liked { pal.accent } else { pal.text_muted },
+        active_action_ink,
+        pal.accent_gradient,
         like_scale,
         like_ring,
     ))
@@ -513,7 +555,7 @@ pub fn track_row<'a>(
     .style(theme::ghost_button(pal, 6.0));
 
     let add_btn = tooltip(
-        button(icons::plus(15.0, pal.text_muted))
+        button(icons::plus(15.0, active_action_ink))
             .padding(6)
             .on_press(Message::OpenAddToPlaylist(track.id))
             .style(theme::ghost_button(pal, 6.0)),
@@ -526,7 +568,7 @@ pub fn track_row<'a>(
     let dur_label = text(format_duration(Duration::from_millis(track.duration_ms)))
         .size(11)
         .font(FONT_MONO)
-        .color(pal.text_muted);
+        .color(active_action_ink);
 
     container(
         row![
@@ -556,10 +598,11 @@ pub fn track_row<'a>(
     .style(move |_| {
         if is_active {
             container::Style {
-                background: Some(Color::from_rgba(1.0, 1.0, 1.0, 0.05).into()),
+                background: Some(pal.accent_soft.into()),
                 border: Border {
+                    color: pal.accent_gradient.soft_wash(0.24),
+                    width: 1.0,
                     radius: 8.0.into(),
-                    ..Default::default()
                 },
                 ..Default::default()
             }
@@ -616,7 +659,7 @@ pub fn auth_required_banner<'a>(title: &'a str, body: &'a str, pal: AppPalette) 
                 button(text("Sign in").size(13).font(FONT_UI_MEDIUM))
                     .padding([8, 18])
                     .on_press(Message::OpenSignIn)
-                    .style(theme::coral_button(999.0)),
+                    .style(theme::accent_button(pal, 999.0)),
                 button(text("Browse Discover").size(13).font(FONT_UI_MEDIUM))
                     .padding([8, 16])
                     .on_press(Message::Navigate(NavRoute::Home))

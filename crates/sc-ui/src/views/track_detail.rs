@@ -99,9 +99,9 @@ pub fn view<'a>(
         };
 
         let play_icon = if is_active_track && is_playing {
-            icons::pause(15.0, Color::WHITE)
+            icons::pause(15.0, pal.on_accent)
         } else {
-            icons::play(15.0, Color::WHITE)
+            icons::play(15.0, pal.on_accent)
         };
         let play_label = if is_active_track && is_playing {
             "Pause"
@@ -149,14 +149,15 @@ pub fn view<'a>(
             )
             .padding([8, 22])
             .on_press(play_msg)
-            .style(theme::coral_button(999.0)),
+            .style(theme::accent_button(pal, 999.0)),
             button(
                 row![
                     animated_heart_icon(
                         22.0,
                         15.0,
                         is_liked,
-                        if is_liked { pal.accent } else { pal.text_primary },
+                        pal.text_primary,
+                        pal.accent_gradient,
                         like_scale,
                         like_ring,
                     ),
@@ -411,7 +412,7 @@ pub fn view<'a>(
                 .font(FONT_UI_MEDIUM),
         )
         .padding([8, 18])
-        .style(theme::coral_button(999.0));
+        .style(theme::accent_button(pal, 999.0));
         if !comment_posting {
             post_btn = post_btn.on_press(Message::SubmitComment);
         }
@@ -457,7 +458,7 @@ pub fn view<'a>(
                     button(text("Sign in").size(12).font(FONT_UI_MEDIUM))
                         .padding([6, 14])
                         .on_press(Message::OpenSignIn)
-                        .style(theme::coral_button(999.0)),
+                        .style(theme::accent_button(pal, 999.0)),
                 ]
                 .align_y(Alignment::Center),
             )
@@ -513,7 +514,7 @@ pub fn view<'a>(
                             text(format!("@ {}", format_duration(target)))
                                 .size(11)
                                 .font(FONT_MONO)
-                                .color(pal.accent),
+                                .color(pal.accent_text),
                         )
                         .padding([2, 7])
                         .on_press(Message::SeekOrPlayTrackAt {
@@ -528,18 +529,18 @@ pub fn view<'a>(
                             button::Style {
                                 background: Some(
                                     if hovered {
-                                        Color::from_rgba(250.0 / 255.0, 36.0 / 255.0, 60.0 / 255.0, 0.24)
+                                        pal.accent_gradient.soft_wash(0.24)
                                     } else {
                                         pal.accent_soft
                                     }
                                     .into(),
                                 ),
                                 border: Border {
-                                    color: Color::from_rgba(250.0 / 255.0, 36.0 / 255.0, 60.0 / 255.0, 0.35),
+                                    color: pal.accent_gradient.soft_wash(0.35),
                                     width: 1.0,
                                     radius: 999.0.into(),
                                 },
-                                text_color: pal.accent,
+                                text_color: pal.accent_text,
                                 ..Default::default()
                             }
                         }),

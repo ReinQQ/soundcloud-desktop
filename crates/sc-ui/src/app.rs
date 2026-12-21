@@ -2,7 +2,9 @@
 //! async `sc-core` / `sc-audio` orchestration, Discord RPC, SMTC, and system tray.
 
 use crate::artwork::{fetch_and_decode_artwork, ArtworkStore, DecodedArtwork, DIM_CARD, DIM_HERO, DIM_ROW};
+use crate::background::{self, BackgroundFrame, DecodedBackground};
 use crate::canvas_widgets;
+use crate::effects::{self, SnowField, VisualizerState};
 use crate::models::{
     encode_image_data_url, hydrate_shelf_playlist_artwork, parse_comment, parse_discover_shelves,
     parse_playlist, parse_search_results, parse_stream_page, parse_track, parse_track_detail,
@@ -12,29 +14,31 @@ use crate::models::{
 };
 use crate::motion::{MotionState, TAB_SLIDE_DURATION};
 use crate::native::{self, NativeEvent, NativeIntegration, SmtcState, SmtcUpdate};
-use crate::theme::{self, AppPalette, FONT_UI};
+use crate::theme::{self, AccentGradient, AppPalette, FONT_UI};
 use crate::views::{
-    home, library, modals, player_dock, profile, queue_drawer, search, sidebar, titlebar,
-    track_detail,
+    home, library, mini_player, modals, player_dock, profile, queue_drawer, search, sidebar,
+    titlebar, track_detail,
 };
 use iced::futures::channel::mpsc::Sender;
 use iced::futures::SinkExt;
 use iced::keyboard::{self, key, Key};
 use iced::mouse;
-use iced::widget::image::Handle as ImageHandle;
+use iced::widget::image::{FilterMethod, Handle as ImageHandle, Image};
 use iced::widget::operation;
-use iced::{event, window, Element, Event, Length, Size, Subscription, Task, Theme};
+use iced::{event, window, ContentFit, Element, Event, Length, Size, Subscription, Task, Theme};
 use sc_audio::{
     list_output_devices, AudioEngine, PlayerCommand, PlayerEvent, PlayerSnapshot, PlayerState,
     RepeatMode, TrackInfo,
 };
 use sc_core::{
     cleanup_legacy_artifacts, default_config_dir, default_local_data_dir, default_settings_path,
-    download_or_update_ytdlp, format_update_error, is_allowed_release_url,
-    normalize_datadome_cookie, normalize_oauth_token, preserve_server_managed_fields, probe_ytdlp,
-    redact_credentials_in_text, validate_proxy_url, AppSettings, DiscordRpcHandle, GetMeError,
-    MediaCache, MediaCacheConfig, ProfileUpdateFields, ProxyTestDetails, SoundCloudClient,
-    StreamUnavailableReason, ThemeMode, TrackPayload, UpdateInfo, YtdlpStatus,
+    default_themes_dir, download_or_update_ytdlp, format_update_error, is_allowed_release_url,
+    launch_staged_update_and_relaunch, normalize_datadome_cookie, normalize_oauth_token,
+    preserve_server_managed_fields, probe_ytdlp, redact_credentials_in_text, validate_proxy_url,
+    AccentPreset, AppSettings, CacheUsage, DiscordRpcHandle, EqPreset, GetMeError, MediaCache,
+    MediaCacheConfig, ProfileUpdateFields, ProxyTestDetails, SnowMode, SoundCloudClient,
+    StagedUpdate, StreamUnavailableReason, ThemeMode, TrackPayload, UpdateInfo, VisualizerMode,
+    YtdlpStatus,
 };
 
 fn is_datadome_error(msg: &str) -> bool {
@@ -67,7 +71,6 @@ const DRM_SKIP_TOAST_MS: u64 = 2500;
 const MAX_DRM_AUTO_SKIPS: u32 = 5;
 const MAX_ARTWORK_BATCH: usize = 64;
 const MAX_HISTORY_LEN: usize = 64;
-const APP_ICON_PNG: &[u8] = include_bytes!("../assets/icons/icon-128.png");
 
 fn reset_track_progress(
     snapshot: &mut PlayerSnapshot,
@@ -176,6 +179,16 @@ pub enum ProfileTab {
     Likes,
 }
 
+/// Active tab inside the right-hand Queue & History drawer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum QueueTab {
+    /// Active track and reorderable upcoming queue.
+    #[default]
+    UpNext,
+    /// Recently played tracks in reverse chronological order.
+    History,
+}
+
 /// Modal dialog currently displayed over the workspace.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActiveModal {
@@ -187,6 +200,8 @@ pub enum ActiveModal {
     AddToPlaylist(u64),
     /// Edit own SoundCloud profile metadata, avatar, and banner.
     EditProfile,
+    /// Keyboard shortcuts and Windows global hotkeys cheatsheet (`?`).
+    Hotkeys,
 }
 
 /// Non-blocking floating toast notification.
@@ -259,6 +274,12 @@ pub enum Message {
     CardHovered(Option<String>),
     /// Toggles the right-hand Queue Drawer.
     ToggleQueueDrawer,
+    /// Toggles the main-screen Equalizer popover anchored above the dock's EQ button (`E`).
+    ToggleEqPopover,
+    /// Closes the main-screen Equalizer popover.
+    CloseEqPopover,
+    /// Closes the Settings modal and opens the main-screen Equalizer popover.
+    OpenEqFromSettings,
     /// Toggles the top-right account popover menu.
     ToggleAccountMenu,
     /// Closes the top-right account popover menu.
@@ -455,6 +476,25 @@ pub enum Message {
     PlayQueueIndex(usize),
     /// Removes a track from the queue.
     RemoveQueueIndex(usize),
+    /// Reorders an upcoming track inside the queue (`delta: -1` up, `+1` down).
+    MoveQueueItem {
+        /// Current index in `queue_tracks`.
+        index: usize,
+        /// Direction step (`-1` or `+1`).
+        delta: isize,
+    },
+    /// Clears all upcoming tracks while keeping the active track playing.
+    ClearUpcomingQueue,
+    /// Switches between `Up Next` and `History` tabs in the Queue drawer.
+    QueueTabSelected(QueueTab),
+    /// Replays a track from session Play History.
+    PlayHistoryIndex(usize),
+    /// Clears session Play History.
+    ClearPlayHistory,
+    /// Saves the current queue as a private SoundCloud playlist.
+    SaveQueueAsPlaylist,
+    /// Save-queue-as-playlist request finished.
+    QueuePlaylistSaved(Result<String, String>),
     /// Clears the entire queue and stops playback.
     ClearQueue,
     /// Toggles play/pause.
@@ -550,8 +590,80 @@ pub enum Message {
     SignOut,
 
     // Settings
+    /// Updates the compact search/filter input inside the Settings modal.
+    SettingsSearchChanged(String),
     /// Updates draft theme mode.
     DraftThemeChanged(ThemeMode),
+    /// Updates draft 2-color accent gradient preset (live preview).
+    DraftAccentPresetChanged(AccentPreset),
+    /// Opens native file picker for custom background (PNG/JPG/WebP/GIF).
+    PickCustomBackground,
+    /// Native file picker + copy into `themes/` completed.
+    CustomBackgroundPicked(Option<Result<PathBuf, String>>),
+    /// Removes the draft custom background (restores solid Dark Gray/AMOLED surface).
+    RemoveCustomBackground,
+    /// Off-thread custom background decode & one-shot blur finished.
+    CustomBackgroundLoaded {
+        /// Monotonic background load sequence to drop stale results.
+        seq: u64,
+        /// Blur radius baked into the decoded frames.
+        blur_px: u8,
+        /// Decode result.
+        result: Result<DecodedBackground, String>,
+    },
+    /// Updates draft background dim scrim opacity (`0.0..=0.90`).
+    DraftBgDimChanged(f32),
+    /// Updates draft background blur slider value (`0..=24` px) without running per-frame blur.
+    DraftBgBlurChanged(u8),
+    /// Recomputes one-shot off-thread blur once the user releases the blur slider.
+    CommitDraftBgBlur,
+    /// Updates draft panel translucency opacity (`0.35..=1.0`).
+    DraftPanelOpacityChanged(f32),
+    /// Toggles auto-matching accent gradient from the custom background.
+    DraftBgAutoAccentChanged(bool),
+    /// Updates draft ambient background glow intensity (`0.0..=1.0`; `0.0` = Off).
+    DraftAmbientGlowChanged(f32),
+    /// Updates draft falling snow overlay mode (`Off` / `Light` / `Heavy`).
+    DraftSnowModeChanged(SnowMode),
+    /// Updates draft live PCM audio visualizer mode (`Off` / `PlayerGlow` / `MinimalBars`).
+    DraftVisualizerModeChanged(VisualizerMode),
+    /// Toggles the 5-band equalizer from the main-screen EQ popover and persists immediately.
+    EqEnabledChanged(bool),
+    /// Applies a built-in EQ preset from the main-screen EQ popover and persists immediately.
+    EqPresetSelected(EqPreset),
+    /// Adjusts one EQ band gain (`-12..=+12 dB`) from the main-screen EQ popover in real time.
+    EqBandChanged {
+        /// Band index `0..5`.
+        band: usize,
+        /// Gain in dB.
+        gain_db: f32,
+    },
+    /// Resets all 5 EQ bands to Flat (`0 dB`) and persists immediately.
+    EqResetFlat,
+    /// Persists live EQ slider changes when the user releases a slider handle.
+    CommitEqSettings,
+    /// Toggles smooth volume normalization from the main-screen EQ popover and persists immediately.
+    VolumeNormChanged(bool),
+    /// Toggles OS-level Windows global hotkeys draft.
+    DraftGlobalHotkeysChanged(bool),
+    /// Toggles Compact Always-on-Top Mini-Player mode (`Ctrl+M`).
+    ToggleMiniPlayer,
+    /// Opens the Keyboard Shortcuts cheatsheet modal (`?`).
+    OpenHotkeysModal,
+    /// Starts 1-click SHA-256-verified self-update download and staging.
+    StartSelfUpdate,
+    /// 1-click self-update download and SHA-256 verification finished.
+    SelfUpdateReady(Result<StagedUpdate, String>),
+    /// Window regained OS focus (clears minimized pause flag).
+    WindowFocused,
+    /// Low-frequency (`<= 30 Hz`) tick advancing animated GIF/WebP background when no 60 Hz tick runs.
+    BgFrameTick(Instant),
+    /// Background disk cache usage scan completed.
+    CacheUsageLoaded(CacheUsage),
+    /// Clears cached artwork, waveforms, and theme assets (preserving `settings.json` and `yt-dlp.exe`).
+    ClearMediaCache,
+    /// Disk/memory cache clear finished.
+    MediaCacheCleared(Result<CacheUsage, String>),
     /// Updates draft proxy toggle.
     DraftProxyEnabledChanged(bool),
     /// Protocol pill clicked (`http`, `https`, `socks4`, `socks5`).
@@ -707,17 +819,25 @@ pub struct ScApp {
     audio: Option<AudioEngine>,
     native: NativeIntegration,
     window_hidden: bool,
+    window_minimized: bool,
     window_width: f32,
+    window_height: f32,
+    mini_player_mode: bool,
     minimize_to_tray: bool,
+    global_hotkeys_enabled: bool,
 
     // Navigation & overlays
     route: NavRoute,
     history_back: Vec<NavRoute>,
     history_forward: Vec<NavRoute>,
     theme_mode: ThemeMode,
+    accent_preset: AccentPreset,
     queue_open: bool,
+    eq_popover_open: bool,
     account_menu_open: bool,
     modal: Option<ActiveModal>,
+    exiting_modal: Option<ActiveModal>,
+    mini_bounds_anim: Option<(native::WindowRect, native::WindowRect, bool)>,
     toast: Option<ToastNotice>,
     toast_seq: u64,
     motion: MotionState,
@@ -801,6 +921,9 @@ pub struct ScApp {
     player_snapshot: PlayerSnapshot,
     queue_tracks: Vec<UiTrack>,
     queue_current_index: Option<usize>,
+    queue_tab: QueueTab,
+    play_history: Vec<UiTrack>,
+    saving_queue_playlist: bool,
     pending_seek_after_play: Option<(u64, Duration)>,
     pending_play_track_id: Option<u64>,
     unavailable_tracks: HashMap<u64, StreamUnavailableReason>,
@@ -817,14 +940,53 @@ pub struct ScApp {
     // Visual caches
     artwork: ArtworkStore,
     ambient_color: [f32; 3],
+    cover_gradient: Option<([f32; 3], [f32; 3])>,
     glow_handle: ImageHandle,
+    canvas_glow_handle: Option<ImageHandle>,
+    custom_bg_path: Option<String>,
+    bg_dim: f32,
+    bg_blur: u8,
+    panel_opacity: f32,
+    bg_auto_accent: bool,
+    ambient_glow_intensity: f32,
+    snow_mode: SnowMode,
+    visualizer_mode: VisualizerMode,
+    eq_enabled: bool,
+    eq_preset: EqPreset,
+    eq_bands_db: [f32; 5],
+    volume_normalization: bool,
+    bg_frames: Vec<BackgroundFrame>,
+    bg_frame_idx: usize,
+    bg_next_frame_at: Instant,
+    bg_accent_gradient: Option<([f32; 3], [f32; 3])>,
+    bg_load_seq: u64,
+    bg_loading: bool,
+    bg_status_note: Option<String>,
+    bg_loaded_blur: u8,
+    snow: SnowField,
+    visualizer: VisualizerState,
+    last_anim_tick: Option<Instant>,
 
     // Settings draft
+    settings_search: String,
+    cache_usage: Option<CacheUsage>,
+    cache_clearing: bool,
     proxy_enabled: bool,
     proxy_url: String,
     discord_enabled: bool,
     applied_audio_device: Option<String>,
     draft_theme: ThemeMode,
+    draft_accent_preset: AccentPreset,
+    draft_custom_bg_path: Option<String>,
+    draft_imported_bg_paths: Vec<PathBuf>,
+    draft_bg_dim: f32,
+    draft_bg_blur: u8,
+    draft_panel_opacity: f32,
+    draft_bg_auto_accent: bool,
+    draft_ambient_glow_intensity: f32,
+    draft_snow_mode: SnowMode,
+    draft_visualizer_mode: VisualizerMode,
+    draft_global_hotkeys: bool,
     draft_proxy_enabled: bool,
     draft_proxy_url: String,
     draft_proxy_revealed: bool,
@@ -848,6 +1010,8 @@ pub struct ScApp {
     discord_status: String,
     available_update: Option<UpdateInfo>,
     update_checking: bool,
+    update_installing: bool,
+    update_status_msg: Option<String>,
     update_error: Option<String>,
 }
 
@@ -875,42 +1039,33 @@ impl ScApp {
             mut startup_toast,
             startup_proxy_fallback,
         } = ctx;
-        let (
-            theme_mode,
-            initial_volume,
-            discord_enabled,
-            draft_proxy_enabled,
-            draft_proxy_url,
-            minimize_to_tray,
-            draft_ytdlp_fallback,
-            draft_audio_device,
-            has_token,
-        ) = settings_arc
+        let initial_settings = settings_arc
             .read()
-            .map(|s| {
-                (
-                    s.theme,
-                    s.volume.clamp(0.0, 1.0),
-                    s.discord_rpc_enabled,
-                    s.proxy_enabled,
-                    s.proxy_url.clone(),
-                    s.minimize_to_tray,
-                    s.ytdlp_fallback_enabled,
-                    s.audio_device.clone(),
-                    s.oauth_token.is_some(),
-                )
-            })
-            .unwrap_or((
-                ThemeMode::DarkGray,
-                1.0,
-                true,
-                false,
-                String::new(),
-                true,
-                true,
-                None,
-                false,
-            ));
+            .map(|s| s.clone())
+            .unwrap_or_default();
+        let theme_mode = initial_settings.theme;
+        let accent_preset = initial_settings.accent_preset;
+        let custom_bg_path = initial_settings.custom_bg_path.clone();
+        let bg_dim = initial_settings.bg_dim;
+        let bg_blur = initial_settings.bg_blur;
+        let panel_opacity = initial_settings.panel_opacity;
+        let bg_auto_accent = initial_settings.bg_auto_accent;
+        let ambient_glow_intensity = initial_settings.ambient_glow_intensity;
+        let snow_mode = initial_settings.snow_mode;
+        let visualizer_mode = initial_settings.visualizer_mode;
+        let eq_enabled = initial_settings.eq_enabled;
+        let eq_preset = initial_settings.eq_preset;
+        let eq_bands_db = initial_settings.eq_bands_db;
+        let volume_normalization = initial_settings.volume_normalization;
+        let global_hotkeys_enabled = initial_settings.global_hotkeys_enabled;
+        let initial_volume = initial_settings.volume.clamp(0.0, 1.0);
+        let discord_enabled = initial_settings.discord_rpc_enabled;
+        let draft_proxy_enabled = initial_settings.proxy_enabled;
+        let draft_proxy_url = initial_settings.proxy_url.clone();
+        let minimize_to_tray = initial_settings.minimize_to_tray;
+        let draft_ytdlp_fallback = initial_settings.ytdlp_fallback_enabled;
+        let draft_audio_device = initial_settings.audio_device.clone();
+        let has_token = initial_settings.oauth_token.is_some();
 
         let cache_root = default_local_data_dir()
             .unwrap_or_else(|| std::env::temp_dir().join("soundcloud-desktop-cache"));
@@ -934,11 +1089,19 @@ impl ScApp {
 
         let audio_devices = list_output_devices();
 
+        let initial_gradient = AccentGradient::from_preset(accent_preset);
+        let initial_ambient = if accent_preset == AccentPreset::CoralRed {
+            DEFAULT_AMBIENT_RGB
+        } else {
+            initial_gradient.ambient_rgb()
+        };
         let initial_glow = canvas_widgets::build_ambient_glow_texture(
-            DEFAULT_AMBIENT_RGB,
-            AppPalette::for_mode(theme_mode).glow_alpha,
+            initial_ambient,
+            AppPalette::for_mode_and_gradient(theme_mode, initial_gradient).glow_alpha,
         );
         let mut motion = MotionState::new();
+        let (init_s, init_e) = initial_gradient.to_rgb_pair();
+        motion.snap_accent(init_s, init_e);
         motion
             .theme_seg_pos
             .snap(if theme_mode == ThemeMode::Amoled {
@@ -949,9 +1112,25 @@ impl ScApp {
         motion
             .proxy_seg_pos
             .snap(proxy_scheme_index(&draft_proxy_url));
+        motion
+            .eq_toggle_pos
+            .snap(if eq_enabled { 1.0 } else { 0.0 });
+        motion
+            .norm_toggle_pos
+            .snap(if volume_normalization { 1.0 } else { 0.0 });
         if startup_toast.is_some() {
             motion.start_toast_enter(Instant::now());
         }
+
+        let initial_canvas_glow = (ambient_glow_intensity > 0.001).then(|| {
+            canvas_widgets::build_canvas_ambient_glow_texture(
+                init_s,
+                init_e,
+                ambient_glow_intensity,
+            )
+        });
+        let mut initial_snow = SnowField::new();
+        initial_snow.set_mode(snow_mode, 1280.0, 780.0);
 
         let mut app = Self {
             settings: settings_arc,
@@ -962,15 +1141,23 @@ impl ScApp {
             audio,
             native: NativeIntegration::new(),
             window_hidden: false,
+            window_minimized: false,
             window_width: 1280.0,
+            window_height: 780.0,
+            mini_player_mode: false,
             minimize_to_tray,
+            global_hotkeys_enabled,
             route: NavRoute::Home,
             history_back: Vec::new(),
             history_forward: Vec::new(),
             theme_mode,
+            accent_preset,
             queue_open: false,
+            eq_popover_open: false,
             account_menu_open: false,
             modal: None,
+            exiting_modal: None,
+            mini_bounds_anim: None,
             toast: startup_toast,
             toast_seq: 0,
             motion,
@@ -1041,6 +1228,9 @@ impl ScApp {
             },
             queue_tracks: Vec::new(),
             queue_current_index: None,
+            queue_tab: QueueTab::UpNext,
+            play_history: Vec::new(),
+            saving_queue_playlist: false,
             pending_seek_after_play: None,
             pending_play_track_id: None,
             unavailable_tracks: HashMap::new(),
@@ -1058,13 +1248,52 @@ impl ScApp {
             },
             muted: initial_volume <= 0.001,
             artwork: ArtworkStore::default(),
-            ambient_color: DEFAULT_AMBIENT_RGB,
+            ambient_color: initial_ambient,
+            cover_gradient: None,
             glow_handle: initial_glow,
+            canvas_glow_handle: initial_canvas_glow,
+            custom_bg_path: custom_bg_path.clone(),
+            bg_dim,
+            bg_blur,
+            panel_opacity,
+            bg_auto_accent,
+            ambient_glow_intensity,
+            snow_mode,
+            visualizer_mode,
+            eq_enabled,
+            eq_preset,
+            eq_bands_db,
+            volume_normalization,
+            bg_frames: Vec::new(),
+            bg_frame_idx: 0,
+            bg_next_frame_at: Instant::now(),
+            bg_accent_gradient: None,
+            bg_load_seq: 0,
+            bg_loading: false,
+            bg_status_note: None,
+            bg_loaded_blur: bg_blur,
+            snow: initial_snow,
+            visualizer: VisualizerState::new(),
+            last_anim_tick: None,
+            settings_search: String::new(),
+            cache_usage: None,
+            cache_clearing: false,
             proxy_enabled: !startup_proxy_fallback && draft_proxy_enabled,
             proxy_url: draft_proxy_url.clone(),
             discord_enabled,
             applied_audio_device: draft_audio_device.clone(),
             draft_theme: theme_mode,
+            draft_accent_preset: accent_preset,
+            draft_custom_bg_path: custom_bg_path.clone(),
+            draft_imported_bg_paths: Vec::new(),
+            draft_bg_dim: bg_dim,
+            draft_bg_blur: bg_blur,
+            draft_panel_opacity: panel_opacity,
+            draft_bg_auto_accent: bg_auto_accent,
+            draft_ambient_glow_intensity: ambient_glow_intensity,
+            draft_snow_mode: snow_mode,
+            draft_visualizer_mode: visualizer_mode,
+            draft_global_hotkeys: global_hotkeys_enabled,
             draft_proxy_enabled,
             draft_proxy_url,
             draft_proxy_revealed: false,
@@ -1093,6 +1322,8 @@ impl ScApp {
             discord_status,
             available_update: None,
             update_checking: true,
+            update_installing: false,
+            update_status_msg: None,
             update_error: None,
         };
 
@@ -1143,6 +1374,10 @@ impl ScApp {
                 |()| Message::Noop,
             ),
         ];
+        if let Some(bg_path) = custom_bg_path {
+            tasks.push(app.spawn_load_background(Some(bg_path), bg_blur));
+        }
+
         if has_token {
             let client = app.sc_client.clone();
             tasks.push(Task::perform(
@@ -1160,7 +1395,8 @@ impl ScApp {
     }
 
     fn theme(&self) -> Theme {
-        AppPalette::for_mode(self.theme_mode).to_iced_theme(self.theme_mode)
+        let mode = self.effective_theme_mode();
+        self.active_palette().to_iced_theme(mode)
     }
 
     fn title(&self) -> String {
@@ -1191,13 +1427,23 @@ impl ScApp {
         let open_sub = window::open_events().map(Message::WindowOpened);
         let resize_sub = window::resize_events().map(|(_id, size)| Message::WindowResized(size));
         let close_sub = window::close_requests().map(|_| Message::CloseWindow);
+        let focus_sub = event::listen_with(|ev, _, _| match ev {
+            Event::Window(window::Event::Focused) => Some(Message::WindowFocused),
+            _ => None,
+        });
 
         let events_sub = event::listen_with(|ev, status, _| match (&ev, status) {
             (
                 Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }),
                 _,
             ) if modifiers.command()
-                && matches!(key, Key::Character(c) if c.eq_ignore_ascii_case("k") || c.as_str() == ",") =>
+                && matches!(
+                    key,
+                    Key::Character(c)
+                        if c.eq_ignore_ascii_case("k")
+                            || c.eq_ignore_ascii_case("m")
+                            || c.as_str() == ","
+                ) =>
             {
                 Some(Message::GlobalEvent(ev))
             }
@@ -1216,6 +1462,22 @@ impl ScApp {
                 }),
                 _,
             ) if modifiers.alt() => Some(Message::GlobalEvent(ev)),
+            (
+                Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }),
+                event::Status::Ignored,
+            ) if !modifiers.command()
+                && !modifiers.alt()
+                && matches!(
+                    key,
+                    Key::Character(c)
+                        if c.as_str() == "?"
+                            || (c.as_str() == "/" && modifiers.shift())
+                            || (c.eq_ignore_ascii_case("q") && modifiers.is_empty())
+                            || (c.eq_ignore_ascii_case("e") && modifiers.is_empty())
+                ) =>
+            {
+                Some(Message::GlobalEvent(ev))
+            }
             (
                 Event::Keyboard(keyboard::Event::KeyPressed {
                     key:
@@ -1240,21 +1502,29 @@ impl ScApp {
             _ => None,
         });
 
-        // Suspend all periodic timers when hidden in tray (~0% idle CPU). The 16ms (~60 fps) clock
-        // runs strictly while visible AND either playing or finishing a bounded UI transition.
-        if self.window_hidden {
-            Subscription::batch([audio_sub, native_sub, open_sub, resize_sub, close_sub])
+        // Suspend all periodic timers when hidden in tray or minimized (`0 Hz` idle CPU).
+        // The 16ms (~60 fps) clock runs strictly while visible AND (playing, finishing a bounded
+        // UI transition, or rendering active falling snow outside Mini-Player); animated GIF/WebP
+        // alone runs <= 30 Hz.
+        if self.window_hidden || self.window_minimized {
+            Subscription::batch([audio_sub, native_sub, open_sub, resize_sub, close_sub, focus_sub])
         } else {
             let mut subs = vec![
-                audio_sub, native_sub, open_sub, resize_sub, close_sub, events_sub,
+                audio_sub, native_sub, open_sub, resize_sub, close_sub, focus_sub, events_sub,
             ];
             if self.discord_enabled {
                 subs.push(iced::time::every(Duration::from_secs(5)).map(|_| Message::StatusTick));
             }
             let is_playing = self.player_snapshot.state == PlayerState::Playing;
-            if is_playing || self.motion.has_active() {
+            let snow_active = self.snow_enabled_and_visible();
+            let needs_60hz = is_playing || self.motion.has_active() || snow_active;
+            if needs_60hz {
                 subs.push(
                     iced::time::every(Duration::from_millis(16)).map(Message::AnimTick),
+                );
+            } else if self.bg_frames.len() > 1 {
+                subs.push(
+                    iced::time::every(Duration::from_millis(33)).map(Message::BgFrameTick),
                 );
             }
             Subscription::batch(subs)
@@ -1265,31 +1535,76 @@ impl ScApp {
         match msg {
             Message::Noop => Task::none(),
             Message::WindowOpened(id) => {
-                self.native.init_tray();
+                let (s, e) = self.target_accent_gradient().to_rgb_u8();
+                self.native.init_tray(s, e);
                 window::run(id, native::extract_hwnd).map(Message::WindowHandleReady)
             }
             Message::WindowResized(size) => {
-                if size.width.is_finite() && size.width > 0.0 {
-                    self.window_width = size.width;
+                let minimized = size.width <= 1.0
+                    || size.height <= 1.0
+                    || self.native.is_window_minimized();
+                self.window_minimized = minimized;
+                if minimized {
+                    self.visualizer.reset();
+                    self.last_anim_tick = None;
+                } else {
+                    if size.width.is_finite() && size.width > 1.0 {
+                        self.window_width = size.width;
+                    }
+                    if size.height.is_finite() && size.height > 1.0 {
+                        self.window_height = size.height;
+                    }
                 }
                 self.native.sync_window_corners();
+                Task::none()
+            }
+            Message::WindowFocused => {
+                let minimized = self.native.is_window_minimized();
+                if self.window_minimized != minimized {
+                    self.window_minimized = minimized;
+                    self.last_anim_tick = None;
+                }
                 Task::none()
             }
             Message::WindowHandleReady(hwnd_opt) => {
                 if let Some(hwnd) = hwnd_opt {
                     self.native.init_smtc(hwnd);
                     self.native.init_window_chrome(self.theme_mode);
+                    let (s, e) = self.target_accent_gradient().to_rgb_u8();
+                    self.native.update_app_icon(s, e);
+                    if self.global_hotkeys_enabled {
+                        let conflicts = self.native.set_global_hotkeys_enabled(true);
+                        if !conflicts.is_empty() {
+                            return self.show_toast(
+                                format!(
+                                    "Global hotkeys unavailable (in use): {}",
+                                    conflicts.join(", ")
+                                ),
+                                None,
+                                false,
+                                true,
+                            );
+                        }
+                    }
                 }
                 Task::none()
             }
             Message::DragWindow => window::latest().and_then(window::drag),
-            Message::MinimizeWindow => window::latest().and_then(|id| window::minimize(id, true)),
+            Message::MinimizeWindow => {
+                self.window_minimized = true;
+                self.visualizer.reset();
+                self.last_anim_tick = None;
+                window::latest().and_then(|id| window::minimize(id, true))
+            }
             Message::ToggleMaximize => window::latest().and_then(window::toggle_maximize),
             Message::CloseWindow => {
                 if self.minimize_to_tray {
                     self.window_hidden = true;
+                    self.exiting_modal = None;
                     self.audio_level = 0.0;
                     self.visual_level = 0.0;
+                    self.visualizer.reset();
+                    self.last_anim_tick = None;
                     self.motion.settle_all();
                     self.native.set_window_visible(false);
                     Task::none()
@@ -1320,11 +1635,19 @@ impl ScApp {
             Message::GlobalEvent(ev) => self.handle_hotkey(ev),
 
             Message::Navigate(route) => {
+                let now = Instant::now();
                 self.account_menu_open = false;
+                self.motion.set_account_menu_open(false, now);
+                self.eq_popover_open = false;
+                self.motion.set_eq_popover_open(false, now);
                 self.navigate_to(route, true)
             }
             Message::NavigateBack => {
+                let now = Instant::now();
                 self.account_menu_open = false;
+                self.motion.set_account_menu_open(false, now);
+                self.eq_popover_open = false;
+                self.motion.set_eq_popover_open(false, now);
                 if let Some(prev) = pop_history(&mut self.history_back, &mut self.history_forward, &self.route) {
                     self.navigate_to(prev, false)
                 } else {
@@ -1332,7 +1655,11 @@ impl ScApp {
                 }
             }
             Message::NavigateForward => {
+                let now = Instant::now();
                 self.account_menu_open = false;
+                self.motion.set_account_menu_open(false, now);
+                self.eq_popover_open = false;
+                self.motion.set_eq_popover_open(false, now);
                 if let Some(next) = pop_history(&mut self.history_forward, &mut self.history_back, &self.route) {
                     self.navigate_to(next, false)
                 } else {
@@ -1344,24 +1671,73 @@ impl ScApp {
                 Task::none()
             }
             Message::ToggleQueueDrawer => {
+                let now = Instant::now();
                 self.queue_open = !self.queue_open;
-                self.motion.set_queue_open(self.queue_open, Instant::now());
+                if self.queue_open && self.eq_popover_open {
+                    self.eq_popover_open = false;
+                    self.motion.set_eq_popover_open(false, now);
+                }
+                self.motion.set_queue_open(self.queue_open, now);
                 Task::none()
             }
+            Message::ToggleEqPopover => {
+                if self.mini_player_mode {
+                    return Task::none();
+                }
+                let now = Instant::now();
+                self.eq_popover_open = !self.eq_popover_open;
+                if self.eq_popover_open {
+                    self.account_menu_open = false;
+                    self.motion.set_account_menu_open(false, now);
+                }
+                self.motion.set_eq_popover_open(self.eq_popover_open, now);
+                Task::none()
+            }
+            Message::CloseEqPopover => {
+                self.eq_popover_open = false;
+                self.motion.set_eq_popover_open(false, Instant::now());
+                Task::none()
+            }
+            Message::OpenEqFromSettings => {
+                let close_task = if matches!(self.modal, Some(ActiveModal::Settings)) {
+                    self.update(Message::CloseModal)
+                } else {
+                    Task::none()
+                };
+                if !self.mini_player_mode {
+                    let now = Instant::now();
+                    self.eq_popover_open = true;
+                    self.motion.set_eq_popover_open(true, now);
+                }
+                close_task
+            }
             Message::ToggleAccountMenu => {
+                let now = Instant::now();
                 self.account_menu_open = !self.account_menu_open;
+                if self.account_menu_open {
+                    self.eq_popover_open = false;
+                    self.motion.set_eq_popover_open(false, now);
+                }
+                self.motion
+                    .set_account_menu_open(self.account_menu_open, now);
                 Task::none()
             }
             Message::CloseAccountMenu => {
                 self.account_menu_open = false;
+                self.motion.set_account_menu_open(false, Instant::now());
                 Task::none()
             }
             Message::OpenSignIn => {
+                let now = Instant::now();
                 self.account_menu_open = false;
+                self.motion.set_account_menu_open(false, now);
+                self.eq_popover_open = false;
+                self.motion.set_eq_popover_open(false, now);
                 self.auth_error = None;
                 self.token_revealed = false;
+                self.exiting_modal = None;
                 self.modal = Some(ActiveModal::SignIn);
-                self.motion.start_modal_enter(Instant::now());
+                self.motion.start_modal_enter(now);
                 Task::none()
             }
             Message::OpenSettings => self.open_settings_modal(false),
@@ -1370,7 +1746,12 @@ impl ScApp {
                 self.open_settings_modal(true)
             }
             Message::OpenAddToPlaylist(track_id) => {
+                let now = Instant::now();
                 self.account_menu_open = false;
+                self.motion.set_account_menu_open(false, now);
+                self.eq_popover_open = false;
+                self.motion.set_eq_popover_open(false, now);
+                self.exiting_modal = None;
                 if self.user.is_none() {
                     self.modal = Some(ActiveModal::SignIn);
                 } else {
@@ -1382,13 +1763,18 @@ impl ScApp {
                     self.add_playlist_error = None;
                     self.modal = Some(ActiveModal::AddToPlaylist(track_id));
                 }
-                self.motion.start_modal_enter(Instant::now());
+                self.motion.start_modal_enter(now);
                 Task::none()
             }
             Message::OpenEditProfile => {
                 let Some(profile) = self.active_profile.clone() else {
                     return Task::none();
                 };
+                let now = Instant::now();
+                self.account_menu_open = false;
+                self.motion.set_account_menu_open(false, now);
+                self.eq_popover_open = false;
+                self.motion.set_eq_popover_open(false, now);
                 self.draft_profile_username = profile.username;
                 self.draft_profile_city = profile.city;
                 self.draft_profile_country = profile.country;
@@ -1397,17 +1783,18 @@ impl ScApp {
                 self.draft_profile_banner = None;
                 self.edit_profile_saving = false;
                 self.edit_profile_error = None;
+                self.exiting_modal = None;
                 self.modal = Some(ActiveModal::EditProfile);
-                self.motion.start_modal_enter(Instant::now());
+                self.motion.start_modal_enter(now);
                 Task::none()
             }
             Message::CloseModal => {
                 let busy = match self.modal {
-                    Some(ActiveModal::Settings) => self.settings_saving,
+                    Some(ActiveModal::Settings) => self.settings_saving || self.update_installing,
                     Some(ActiveModal::SignIn) => self.auth_busy,
                     Some(ActiveModal::EditProfile) => self.edit_profile_saving,
                     Some(ActiveModal::AddToPlaylist(_)) => self.add_playlist_busy,
-                    None => false,
+                    Some(ActiveModal::Hotkeys) | None => false,
                 };
                 if busy {
                     return Task::none();
@@ -1416,25 +1803,62 @@ impl ScApp {
                     self.token_input.clear();
                     self.token_revealed = false;
                 }
+                let mut close_task = Task::none();
                 if matches!(self.modal, Some(ActiveModal::Settings)) {
+                    let bg_reverted = self.draft_custom_bg_path != self.custom_bg_path
+                        || self.bg_loaded_blur != self.bg_blur;
+                    let abandoned = std::mem::take(&mut self.draft_imported_bg_paths);
+                    if !abandoned.is_empty()
+                        && let Some(themes_dir) = default_themes_dir()
+                    {
+                        for p in abandoned {
+                            background::remove_managed_background_file(&p, &themes_dir);
+                        }
+                    }
+                    self.settings_search.clear();
                     self.draft_proxy_revealed = false;
                     self.draft_datadome_input.clear();
                     self.draft_datadome_dirty = false;
                     self.proxy_test_seq = self.proxy_test_seq.wrapping_add(1);
                     self.proxy_testing = false;
+                    self.draft_theme = self.theme_mode;
+                    self.draft_accent_preset = self.accent_preset;
+                    self.draft_custom_bg_path = self.custom_bg_path.clone();
+                    self.draft_bg_dim = self.bg_dim;
+                    self.draft_bg_blur = self.bg_blur;
+                    self.draft_panel_opacity = self.panel_opacity;
+                    self.draft_bg_auto_accent = self.bg_auto_accent;
+                    self.draft_ambient_glow_intensity = self.ambient_glow_intensity;
+                    self.draft_snow_mode = self.snow_mode;
+                    self.draft_visualizer_mode = self.visualizer_mode;
+                    self.draft_global_hotkeys = self.global_hotkeys_enabled;
+                    self.snow
+                        .set_mode(self.snow_mode, self.window_width, self.window_height);
+                    if self.visualizer_mode == VisualizerMode::Off {
+                        self.visualizer.reset();
+                    }
                     self.native
                         .apply_window_border(Some(native::border_rgb_for_theme(self.theme_mode)));
+                    self.rebuild_glow_texture();
+                    self.sync_accent_and_icons(true);
+                    if bg_reverted {
+                        close_task =
+                            self.spawn_load_background(self.custom_bg_path.clone(), self.bg_blur);
+                    }
                 }
                 if matches!(self.modal, Some(ActiveModal::EditProfile)) {
                     self.draft_profile_avatar = None;
                     self.draft_profile_banner = None;
                 }
-                self.modal = None;
+                if let Some(prev_modal) = self.modal.take() {
+                    self.exiting_modal = Some(prev_modal);
+                    self.motion.start_modal_exit(Instant::now());
+                }
                 self.auth_error = None;
                 self.settings_error = None;
                 self.edit_profile_error = None;
                 self.add_playlist_error = None;
-                Task::none()
+                close_task
             }
 
             Message::RefreshDiscover => self.fetch_discover_task(),
@@ -2183,6 +2607,7 @@ impl ScApp {
                 self.waveform_play_seq = self.waveform_play_seq.wrapping_add(1);
                 self.audio_level = 0.0;
                 self.visual_level = 0.0;
+                self.visualizer.reset();
                 reset_track_progress(
                     &mut self.player_snapshot,
                     &mut self.waveform_track_id,
@@ -2270,7 +2695,139 @@ impl ScApp {
                         start_index: next_idx,
                     });
                 }
+                let synced: Vec<TrackInfo> =
+                    self.queue_tracks.iter().map(UiTrack::to_track_info).collect();
+                self.send_audio(PlayerCommand::SyncQueue {
+                    tracks: synced,
+                    current_index: next_idx,
+                })
+            }
+            Message::MoveQueueItem { index, delta } => {
+                if index >= self.queue_tracks.len() || Some(index) == self.queue_current_index {
+                    return Task::none();
+                }
+                let upcoming: Vec<usize> = (0..self.queue_tracks.len())
+                    .filter(|&i| Some(i) != self.queue_current_index)
+                    .collect();
+                let Some(pos) = upcoming.iter().position(|&i| i == index) else {
+                    return Task::none();
+                };
+                let target_pos = (pos as isize + delta)
+                    .clamp(0, upcoming.len().saturating_sub(1) as isize) as usize;
+                let target_idx = upcoming[target_pos];
+                if target_idx == index {
+                    return Task::none();
+                }
+                let item = self.queue_tracks.remove(index);
+                let insert_at = if target_idx > index {
+                    target_idx.min(self.queue_tracks.len())
+                } else {
+                    target_idx
+                };
+                self.queue_tracks.insert(insert_at, item);
+                if let Some(cur) = self.queue_current_index {
+                    let next_cur = if index < cur && insert_at >= cur {
+                        cur - 1
+                    } else if index > cur && insert_at <= cur {
+                        cur + 1
+                    } else {
+                        cur
+                    };
+                    self.queue_current_index = Some(next_cur);
+                    let synced: Vec<TrackInfo> =
+                        self.queue_tracks.iter().map(UiTrack::to_track_info).collect();
+                    return self.send_audio(PlayerCommand::SyncQueue {
+                        tracks: synced,
+                        current_index: next_cur,
+                    });
+                }
                 Task::none()
+            }
+            Message::ClearUpcomingQueue => {
+                let Some(cur_idx) = self.queue_current_index else {
+                    return self.update(Message::ClearQueue);
+                };
+                let Some(active) = self.queue_tracks.get(cur_idx).cloned() else {
+                    return Task::none();
+                };
+                if self.queue_tracks.len() <= 1 {
+                    return Task::none();
+                }
+                self.queue_tracks = vec![active.clone()];
+                self.queue_current_index = Some(0);
+                self.send_audio(PlayerCommand::SyncQueue {
+                    tracks: vec![active.to_track_info()],
+                    current_index: 0,
+                })
+            }
+            Message::QueueTabSelected(tab) => {
+                self.queue_tab = tab;
+                Task::none()
+            }
+            Message::PlayHistoryIndex(idx) => {
+                let Some(track) = self.play_history.get(idx).cloned() else {
+                    return Task::none();
+                };
+                self.update(Message::PlayTracks {
+                    tracks: vec![track],
+                    start_index: 0,
+                })
+            }
+            Message::ClearPlayHistory => {
+                self.play_history.clear();
+                Task::none()
+            }
+            Message::SaveQueueAsPlaylist => {
+                if self.saving_queue_playlist || self.queue_tracks.is_empty() {
+                    return Task::none();
+                }
+                let Some(token) = self.current_token() else {
+                    self.modal = Some(ActiveModal::SignIn);
+                    return Task::none();
+                };
+                let track_ids: Vec<i64> = self
+                    .queue_tracks
+                    .iter()
+                    .filter_map(|t| i64::try_from(t.id).ok())
+                    .collect();
+                if track_ids.is_empty() {
+                    return Task::none();
+                }
+                let title = self
+                    .queue_current_index
+                    .and_then(|i| self.queue_tracks.get(i))
+                    .map(|t| format!("Queue — {}", t.title.chars().take(36).collect::<String>()))
+                    .unwrap_or_else(|| "Saved Queue".to_string());
+                self.saving_queue_playlist = true;
+                let client = self.sc_client.clone();
+                Task::perform(
+                    async move {
+                        client
+                            .create_playlist_with_tracks(&title, false, &track_ids, &token)
+                            .await
+                            .map(|_| format!("Saved {} tracks to playlist \"{title}\".", track_ids.len()))
+                            .map_err(|e| redact_credentials_in_text(&e.to_string()))
+                    },
+                    Message::QueuePlaylistSaved,
+                )
+            }
+            Message::QueuePlaylistSaved(res) => {
+                self.saving_queue_playlist = false;
+                match res {
+                    Ok(msg) => Task::batch([
+                        self.show_toast(msg, None, false, false),
+                        self.fetch_library_task(),
+                    ]),
+                    Err(err) => {
+                        if is_datadome_error(&err) {
+                            self.show_datadome_toast(
+                                "DataDome blocked playlist creation — paste datadome cookie in Settings -> Advanced",
+                            )
+                        } else {
+                            self.show_toast(err, None, false, true)
+                        }
+                    }
+                }
             }
             Message::ClearQueue => {
                 self.queue_tracks.clear();
@@ -2281,6 +2838,7 @@ impl ScApp {
                 self.waveform_play_seq = self.waveform_play_seq.wrapping_add(1);
                 self.audio_level = 0.0;
                 self.visual_level = 0.0;
+                self.visualizer.reset();
                 self.motion.set_playing(false, false, Instant::now());
                 reset_track_progress(
                     &mut self.player_snapshot,
@@ -2427,6 +2985,7 @@ impl ScApp {
                 match artwork {
                     Some(decoded) => {
                         let accent = decoded.accent_rgb;
+                        let grad = decoded.accent_gradient;
                         let is_active_cover = self
                             .player_snapshot
                             .track
@@ -2435,7 +2994,11 @@ impl ScApp {
                             == Some(url.as_str());
                         self.artwork.insert(decoded);
                         if is_active_cover {
+                            self.cover_gradient = Some(grad);
                             self.set_ambient_color(accent);
+                            if self.effective_accent_preset() == AccentPreset::AdaptiveCoverGlow {
+                                self.sync_accent_and_icons(true);
+                            }
                         }
                     }
                     None => self.artwork.finish_failed(&url),
@@ -2751,6 +3314,10 @@ impl ScApp {
             }
 
             // Settings
+            Message::SettingsSearchChanged(q) => {
+                self.settings_search = q;
+                Task::none()
+            }
             Message::DraftThemeChanged(t) => {
                 self.draft_theme = t;
                 self.motion.theme_seg_pos.go(
@@ -2760,7 +3327,400 @@ impl ScApp {
                 );
                 self.native
                     .apply_window_border(Some(native::border_rgb_for_theme(t)));
+                self.rebuild_glow_texture();
                 Task::none()
+            }
+            Message::DraftAccentPresetChanged(preset) => {
+                self.draft_accent_preset = preset;
+                self.sync_accent_and_icons(true);
+                Task::none()
+            }
+            Message::PickCustomBackground => {
+                if self.bg_loading {
+                    return Task::none();
+                }
+                Task::perform(
+                    async move {
+                        let picked = rfd::AsyncFileDialog::new()
+                            .set_title("Choose Background Image or Animated GIF / WebP")
+                            .add_filter(
+                                "Images & Animated GIF/WebP",
+                                &["png", "jpg", "jpeg", "webp", "gif"],
+                            )
+                            .pick_file()
+                            .await?;
+                        let src = picked.path().to_path_buf();
+                        let Some(themes_dir) = default_themes_dir() else {
+                            return Some(Err("Could not locate local app themes directory.".to_string()));
+                        };
+                        let res = tokio::task::spawn_blocking(move || {
+                            background::import_background_to_themes_dir(&src, &themes_dir)
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(format!("Background import task failed: {e}")));
+                        Some(res)
+                    },
+                    Message::CustomBackgroundPicked,
+                )
+            }
+            Message::CustomBackgroundPicked(None) => Task::none(),
+            Message::CustomBackgroundPicked(Some(Ok(dest_path))) => {
+                self.settings_error = None;
+                self.draft_imported_bg_paths.push(dest_path.clone());
+                let path_str = dest_path.to_string_lossy().into_owned();
+                self.draft_custom_bg_path = Some(path_str.clone());
+                self.spawn_load_background(Some(path_str), self.draft_bg_blur)
+            }
+            Message::CustomBackgroundPicked(Some(Err(err))) => {
+                self.settings_error = Some(err);
+                Task::none()
+            }
+            Message::RemoveCustomBackground => {
+                self.draft_custom_bg_path = None;
+                self.bg_status_note = None;
+                self.spawn_load_background(None, 0)
+            }
+            Message::CustomBackgroundLoaded {
+                seq,
+                blur_px,
+                result,
+            } => {
+                if seq != self.bg_load_seq {
+                    return Task::none();
+                }
+                self.bg_loading = false;
+                match result {
+                    Ok(decoded) => {
+                        tracing::info!(
+                            width = decoded.width,
+                            height = decoded.height,
+                            frames = decoded.frames.len(),
+                            total_bytes = decoded.total_bytes,
+                            blur_px,
+                            "custom background ready"
+                        );
+                        let first_delay = decoded
+                            .frames
+                            .first()
+                            .map(|f| f.delay)
+                            .unwrap_or(Duration::from_millis(100));
+                        self.bg_frames = decoded.frames;
+                        self.bg_frame_idx = 0;
+                        self.bg_next_frame_at = Instant::now() + first_delay;
+                        self.bg_accent_gradient = Some(decoded.accent_gradient);
+                        self.bg_status_note = decoded.truncated_notice;
+                        self.bg_loaded_blur = blur_px;
+                        if self.effective_bg_auto_accent() {
+                            self.sync_accent_and_icons(true);
+                        }
+                    }
+                    Err(err) => {
+                        self.bg_frames.clear();
+                        self.bg_frame_idx = 0;
+                        self.bg_accent_gradient = None;
+                        self.bg_status_note = Some(err);
+                    }
+                }
+                Task::none()
+            }
+            Message::DraftBgDimChanged(v) => {
+                self.draft_bg_dim = v.clamp(0.0, 0.90);
+                Task::none()
+            }
+            Message::DraftBgBlurChanged(px) => {
+                self.draft_bg_blur = px.min(24);
+                Task::none()
+            }
+            Message::CommitDraftBgBlur => {
+                if self.draft_custom_bg_path.is_some() && self.draft_bg_blur != self.bg_loaded_blur
+                {
+                    return self.spawn_load_background(
+                        self.draft_custom_bg_path.clone(),
+                        self.draft_bg_blur,
+                    );
+                }
+                Task::none()
+            }
+            Message::DraftPanelOpacityChanged(v) => {
+                self.draft_panel_opacity = v.clamp(0.35, 1.0);
+                Task::none()
+            }
+            Message::DraftBgAutoAccentChanged(b) => {
+                self.draft_bg_auto_accent = b;
+                self.sync_accent_and_icons(true);
+                Task::none()
+            }
+            Message::DraftAmbientGlowChanged(v) => {
+                self.draft_ambient_glow_intensity = v.clamp(0.0, 1.0);
+                self.rebuild_canvas_glow_texture();
+                Task::none()
+            }
+            Message::DraftSnowModeChanged(mode) => {
+                self.draft_snow_mode = mode;
+                self.snow
+                    .set_mode(mode, self.window_width, self.window_height);
+                self.last_anim_tick = None;
+                Task::none()
+            }
+            Message::DraftVisualizerModeChanged(mode) => {
+                self.draft_visualizer_mode = mode;
+                if mode == VisualizerMode::Off {
+                    self.visualizer.reset();
+                }
+                Task::none()
+            }
+            Message::EqEnabledChanged(enabled) => {
+                let now = Instant::now();
+                self.eq_enabled = enabled;
+                self.motion.set_eq_toggle(enabled, now);
+                if let Some(ref engine) = self.audio {
+                    engine.set_eq(enabled, self.eq_bands_db);
+                }
+                self.persist_dsp_settings()
+            }
+            Message::EqPresetSelected(preset) => {
+                let now = Instant::now();
+                apply_eq_preset(
+                    preset,
+                    &mut self.eq_enabled,
+                    &mut self.eq_preset,
+                    &mut self.eq_bands_db,
+                );
+                self.motion.set_eq_toggle(self.eq_enabled, now);
+                if let Some(ref engine) = self.audio {
+                    engine.set_eq(self.eq_enabled, self.eq_bands_db);
+                }
+                self.persist_dsp_settings()
+            }
+            Message::EqBandChanged { band, gain_db } => {
+                if band < 5 {
+                    let now = Instant::now();
+                    self.eq_bands_db[band] = gain_db.clamp(-12.0, 12.0);
+                    self.eq_preset = EqPreset::Custom;
+                    self.eq_enabled = true;
+                    self.motion.set_eq_toggle(true, now);
+                    if let Some(ref engine) = self.audio {
+                        engine.set_eq(true, self.eq_bands_db);
+                    }
+                }
+                Task::none()
+            }
+            Message::EqResetFlat => {
+                let now = Instant::now();
+                apply_eq_preset(
+                    EqPreset::Flat,
+                    &mut self.eq_enabled,
+                    &mut self.eq_preset,
+                    &mut self.eq_bands_db,
+                );
+                self.motion.set_eq_toggle(self.eq_enabled, now);
+                if let Some(ref engine) = self.audio {
+                    engine.set_eq(self.eq_enabled, self.eq_bands_db);
+                }
+                self.persist_dsp_settings()
+            }
+            Message::CommitEqSettings => self.persist_dsp_settings(),
+            Message::VolumeNormChanged(enabled) => {
+                let now = Instant::now();
+                self.volume_normalization = enabled;
+                self.motion.set_norm_toggle(enabled, now);
+                if let Some(ref engine) = self.audio {
+                    engine.set_volume_normalization(enabled);
+                }
+                self.persist_dsp_settings()
+            }
+            Message::DraftGlobalHotkeysChanged(enabled) => {
+                self.draft_global_hotkeys = enabled;
+                Task::none()
+            }
+            Message::OpenHotkeysModal => {
+                let now = Instant::now();
+                self.account_menu_open = false;
+                self.motion.set_account_menu_open(false, now);
+                self.eq_popover_open = false;
+                self.motion.set_eq_popover_open(false, now);
+                self.exiting_modal = None;
+                self.modal = Some(ActiveModal::Hotkeys);
+                self.motion.start_modal_enter(now);
+                Task::none()
+            }
+            Message::ToggleMiniPlayer => {
+                let now = Instant::now();
+                let entering = !self.mini_player_mode;
+                self.mini_player_mode = entering;
+                self.account_menu_open = false;
+                self.motion.set_account_menu_open(false, now);
+                self.eq_popover_open = false;
+                self.motion.set_eq_popover_open(false, now);
+                if entering {
+                    self.modal = None;
+                    self.exiting_modal = None;
+                    self.queue_open = false;
+                    self.motion.set_queue_open(false, now);
+                    if self.native.saved_window_bounds().is_none() {
+                        self.native.capture_window_bounds();
+                    }
+                    let scale = self.native.dpi_scale().clamp(1.0, 3.0);
+                    let mini_w_px = (mini_player::MINI_PLAYER_WIDTH * scale).round() as i32;
+                    let mini_h_px = (mini_player::MINI_PLAYER_HEIGHT * scale).round() as i32;
+                    let from_rect = self.native.get_current_window_rect().or_else(|| {
+                        self.native.saved_window_bounds().map(|b| b.as_rect())
+                    });
+                    if let Some(from) = from_rect {
+                        let work = self.native.get_monitor_work_area(from);
+                        let anchor = self
+                            .native
+                            .saved_window_bounds()
+                            .map_or(from, |b| b.as_rect());
+                        let to = native::compute_mini_target_rect(
+                            anchor,
+                            mini_w_px,
+                            mini_h_px,
+                            work,
+                        );
+                        self.mini_bounds_anim = Some((from, to, true));
+                    } else {
+                        self.mini_bounds_anim = None;
+                    }
+                    self.native.set_always_on_top(true);
+                    self.motion.start_mini_transition(now);
+                    let target = Size::new(
+                        mini_player::MINI_PLAYER_WIDTH,
+                        mini_player::MINI_PLAYER_HEIGHT,
+                    );
+                    let has_native_anim = self.mini_bounds_anim.is_some();
+                    window::latest().and_then(move |id| {
+                        let t = window::set_min_size(id, Some(Size::new(360.0, 108.0)))
+                            .chain(window::set_level(id, window::Level::AlwaysOnTop));
+                        if has_native_anim {
+                            t
+                        } else {
+                            t.chain(window::resize(id, target))
+                        }
+                    })
+                } else {
+                    let from_rect = self.native.get_current_window_rect();
+                    let saved = self.native.saved_window_bounds();
+                    if let (Some(from), Some(b)) = (from_rect, saved) {
+                        self.mini_bounds_anim = Some((from, b.as_rect(), false));
+                        self.native.set_always_on_top(false);
+                        self.motion.start_mini_transition(now);
+                        window::latest().and_then(|id| {
+                            window::set_level(id, window::Level::Normal)
+                                .chain(window::set_min_size(id, Some(Size::new(860.0, 540.0))))
+                        })
+                    } else {
+                        self.mini_bounds_anim = None;
+                        self.native.set_always_on_top(false);
+                        let restored = self.native.restore_saved_window_bounds();
+                        self.motion.start_mini_transition(now);
+                        window::latest().and_then(move |id| {
+                            let mut batch = vec![
+                                window::set_level(id, window::Level::Normal),
+                                window::set_min_size(id, Some(Size::new(860.0, 540.0))),
+                            ];
+                            if restored.is_none() {
+                                batch.push(window::resize(id, Size::new(1280.0, 780.0)));
+                            }
+                            Task::batch(batch)
+                        })
+                    }
+                }
+            }
+            Message::StartSelfUpdate => {
+                if self.update_installing {
+                    return Task::none();
+                }
+                let Some(info) = self.available_update.clone() else {
+                    return Task::none();
+                };
+                if !info.supports_one_click_update() {
+                    return self.show_toast(
+                        "Release is missing SHA256SUMS.txt — click Open to download manually.".to_string(),
+                        Some(info.html_url),
+                        false,
+                        true,
+                    );
+                }
+                self.update_installing = true;
+                self.update_error = None;
+                self.update_status_msg =
+                    Some(format!("Downloading & verifying v{}…", info.version));
+                let client = self.sc_client.clone();
+                Task::perform(
+                    async move {
+                        client
+                            .download_and_verify_update(&info)
+                            .await
+                            .map_err(|e| format_update_error(&e))
+                    },
+                    Message::SelfUpdateReady,
+                )
+            }
+            Message::SelfUpdateReady(res) => {
+                self.update_installing = false;
+                self.update_status_msg = None;
+                match res {
+                    Ok(staged) => match launch_staged_update_and_relaunch(&staged) {
+                        Ok(()) => {
+                            tracing::info!(
+                                version = %staged.version,
+                                sha256 = %staged.sha256_hex,
+                                "launching atomic swap-and-relaunch helper; exiting current process"
+                            );
+                            self.update(Message::QuitApp)
+                        }
+                        Err(err) => {
+                            let msg = format_update_error(&err);
+                            self.update_error = Some(msg.clone());
+                            self.show_toast(msg, None, false, true)
+                        }
+                    },
+                    Err(err) => {
+                        tracing::warn!(error = %err, "self-update failed");
+                        self.update_error = Some(err.clone());
+                        self.show_toast(format!("Update failed: {err}"), None, false, true)
+                    }
+                }
+            }
+            Message::BgFrameTick(now) => {
+                if !self.window_hidden && !self.window_minimized {
+                    self.advance_bg_frame_if_due(now);
+                }
+                Task::none()
+            }
+            Message::CacheUsageLoaded(usage) => {
+                self.cache_usage = Some(usage);
+                Task::none()
+            }
+            Message::ClearMediaCache => {
+                if self.cache_clearing {
+                    return Task::none();
+                }
+                self.cache_clearing = true;
+                let cache = Arc::clone(&self.media_cache);
+                Task::perform(
+                    async move {
+                        cache
+                            .clear_all()
+                            .await
+                            .map_err(|e| redact_credentials_in_text(&e.to_string()))
+                    },
+                    Message::MediaCacheCleared,
+                )
+            }
+            Message::MediaCacheCleared(res) => {
+                self.cache_clearing = false;
+                match res {
+                    Ok(usage) => {
+                        self.cache_usage = Some(usage);
+                        self.show_toast("Cache cleared.".to_string(), None, false, false)
+                    }
+                    Err(err) => {
+                        self.settings_error = Some(format!("Could not clear cache: {err}"));
+                        Task::none()
+                    }
+                }
             }
             Message::DraftProxyEnabledChanged(b) => {
                 self.draft_proxy_enabled = b;
@@ -2906,6 +3866,16 @@ impl ScApp {
                 }
 
                 let draft_theme = self.draft_theme;
+                let draft_accent_preset = self.draft_accent_preset;
+                let draft_custom_bg_path = self.draft_custom_bg_path.clone();
+                let draft_bg_dim = self.draft_bg_dim;
+                let draft_bg_blur = self.draft_bg_blur;
+                let draft_panel_opacity = self.draft_panel_opacity;
+                let draft_bg_auto_accent = self.draft_bg_auto_accent;
+                let draft_ambient_glow_intensity = self.draft_ambient_glow_intensity;
+                let draft_snow_mode = self.draft_snow_mode;
+                let draft_visualizer_mode = self.draft_visualizer_mode;
+                let draft_global_hotkeys = self.draft_global_hotkeys;
                 let draft_proxy_enabled = self.draft_proxy_enabled;
                 let draft_proxy_url = self.draft_proxy_url.clone();
                 let draft_discord_enabled = self.draft_discord_enabled;
@@ -2938,6 +3908,22 @@ impl ScApp {
                             .unwrap_or_default();
                         let mut next = latest.clone();
                         next.theme = draft_theme;
+                        next.accent_preset = draft_accent_preset;
+                        next.custom_bg_path = draft_custom_bg_path;
+                        next.bg_dim = draft_bg_dim;
+                        next.bg_blur = draft_bg_blur;
+                        next.panel_opacity = draft_panel_opacity;
+                        next.bg_auto_accent = draft_bg_auto_accent;
+                        next.ambient_glow_intensity = draft_ambient_glow_intensity;
+                        next.snow_mode = draft_snow_mode;
+                        next.visualizer_mode = draft_visualizer_mode;
+                        // EQ & volume normalization persist immediately from the main-screen EQ
+                        // popover; keep latest committed values so Settings saves never clobber them.
+                        next.eq_enabled = latest.eq_enabled;
+                        next.eq_preset = latest.eq_preset;
+                        next.eq_bands_db = latest.eq_bands_db;
+                        next.volume_normalization = latest.volume_normalization;
+                        next.global_hotkeys_enabled = draft_global_hotkeys;
                         next.proxy_enabled = draft_proxy_enabled;
                         next.proxy_url = draft_proxy_url;
                         next.discord_rpc_enabled = draft_discord_enabled;
@@ -2985,13 +3971,75 @@ impl ScApp {
                 self.settings_saving = false;
                 match result {
                     Ok(saved) => {
+                        let prev_bg_path = self.custom_bg_path.clone();
+                        let bg_blur_mismatch = saved.custom_bg_path.is_some()
+                            && self.bg_loaded_blur != saved.bg_blur;
+                        let imported_in_draft = std::mem::take(&mut self.draft_imported_bg_paths);
+                        if let Some(themes_dir) = default_themes_dir() {
+                            // Remove superseded temporary imports from this modal session.
+                            for p in imported_in_draft {
+                                if saved.custom_bg_path.as_deref() != p.to_str() {
+                                    background::remove_managed_background_file(&p, &themes_dir);
+                                }
+                            }
+                            // Remove previous committed custom background if replaced or removed.
+                            if let Some(old) = prev_bg_path
+                                && saved.custom_bg_path.as_deref() != Some(old.as_str())
+                            {
+                                background::remove_managed_background_file(
+                                    std::path::Path::new(&old),
+                                    &themes_dir,
+                                );
+                            }
+                        }
+
                         let device_changed = self.applied_audio_device != saved.audio_device;
                         self.applied_audio_device.clone_from(&saved.audio_device);
                         let theme_changed = self.theme_mode != saved.theme;
                         self.theme_mode = saved.theme;
+                        self.accent_preset = saved.accent_preset;
+                        self.draft_accent_preset = saved.accent_preset;
+                        self.custom_bg_path = saved.custom_bg_path.clone();
+                        self.draft_custom_bg_path = saved.custom_bg_path.clone();
+                        self.bg_dim = saved.bg_dim;
+                        self.draft_bg_dim = saved.bg_dim;
+                        self.bg_blur = saved.bg_blur;
+                        self.draft_bg_blur = saved.bg_blur;
+                        self.panel_opacity = saved.panel_opacity;
+                        self.draft_panel_opacity = saved.panel_opacity;
+                        self.bg_auto_accent = saved.bg_auto_accent;
+                        self.draft_bg_auto_accent = saved.bg_auto_accent;
+                        self.ambient_glow_intensity = saved.ambient_glow_intensity;
+                        self.draft_ambient_glow_intensity = saved.ambient_glow_intensity;
+                        self.snow_mode = saved.snow_mode;
+                        self.draft_snow_mode = saved.snow_mode;
+                        self.visualizer_mode = saved.visualizer_mode;
+                        self.draft_visualizer_mode = saved.visualizer_mode;
+                        self.eq_enabled = saved.eq_enabled;
+                        self.eq_preset = saved.eq_preset;
+                        self.eq_bands_db = saved.eq_bands_db;
+                        self.volume_normalization = saved.volume_normalization;
+                        self.global_hotkeys_enabled = saved.global_hotkeys_enabled;
+                        self.draft_global_hotkeys = saved.global_hotkeys_enabled;
+                        if let Some(ref engine) = self.audio {
+                            engine.set_eq(saved.eq_enabled, saved.eq_bands_db);
+                            engine.set_volume_normalization(saved.volume_normalization);
+                        }
+                        let hotkey_conflicts = self
+                            .native
+                            .set_global_hotkeys_enabled(saved.global_hotkeys_enabled);
+                        self.snow
+                            .set_mode(saved.snow_mode, self.window_width, self.window_height);
+                        if saved.visualizer_mode == VisualizerMode::Off {
+                            self.visualizer.reset();
+                        }
+                        self.settings_search.clear();
                         if theme_changed {
                             self.rebuild_glow_texture();
                         }
+                        self.sync_accent_and_icons(true);
+                        let proxy_changed = self.proxy_enabled != saved.proxy_enabled
+                            || self.proxy_url != saved.proxy_url;
                         self.proxy_enabled = saved.proxy_enabled;
                         self.proxy_url = saved.proxy_url;
                         self.discord_enabled = saved.discord_rpc_enabled;
@@ -3011,22 +4059,38 @@ impl ScApp {
                         self.modal = None;
                         self.settings_error = None;
                         // Avoid tearing down and recreating the active cpal stream when only
-                        // proxy/theme/behavior settings changed.
-                        let clear_alt_task = self.send_audio(PlayerCommand::ClearFallbackCache);
+                        // proxy/theme/behavior settings changed; only reset yt-dlp / stall cache
+                        // when proxy config changed or fallback was turned off.
+                        let clear_alt_task = if proxy_changed || !saved.ytdlp_fallback_enabled {
+                            self.send_audio(PlayerCommand::ClearFallbackCache)
+                        } else {
+                            Task::none()
+                        };
                         let dev_task = if device_changed {
                             self.send_audio(PlayerCommand::SetOutputDevice(saved.audio_device))
                         } else {
                             Task::none()
                         };
+                        let bg_blur_task = if bg_blur_mismatch {
+                            self.spawn_load_background(saved.custom_bg_path, saved.bg_blur)
+                        } else {
+                            Task::none()
+                        };
+                        let toast_text = if !hotkey_conflicts.is_empty() {
+                            format!(
+                                "Settings saved (hotkeys in use: {}).",
+                                hotkey_conflicts.join(", ")
+                            )
+                        } else if proxy_changed {
+                            "Settings saved (proxy reloaded).".to_string()
+                        } else {
+                            "Settings saved.".to_string()
+                        };
                         Task::batch([
                             clear_alt_task,
                             dev_task,
-                            self.show_toast(
-                                "Settings saved (proxy reloaded).".to_string(),
-                                None,
-                                false,
-                                false,
-                            ),
+                            bg_blur_task,
+                            self.show_toast(toast_text, None, false, !hotkey_conflicts.is_empty()),
                         ])
                     }
                     Err(err) => {
@@ -3060,16 +4124,69 @@ impl ScApp {
                 Task::none()
             }
             Message::AnimTick(now) => {
+                let suspended = self.window_hidden || self.window_minimized;
+                let dt_secs = self
+                    .last_anim_tick
+                    .map(|prev| now.saturating_duration_since(prev).as_secs_f32())
+                    .unwrap_or(0.016)
+                    .clamp(0.0, 0.05);
+                self.last_anim_tick = Some(now);
+
                 let is_playing =
-                    self.player_snapshot.state == PlayerState::Playing && !self.window_hidden;
+                    self.player_snapshot.state == PlayerState::Playing && !suspended;
                 if is_playing {
                     self.visual_level =
                         canvas_widgets::smooth_energy_level(self.visual_level, self.audio_level);
+                    if self.effective_visualizer_mode() != VisualizerMode::Off {
+                        let raw_bands = self
+                            .audio
+                            .as_ref()
+                            .map(AudioEngine::visualizer_bands)
+                            .unwrap_or([0.0; sc_audio::VISUALIZER_BANDS]);
+                        self.visualizer.update_from_raw(raw_bands, true);
+                    } else {
+                        self.visualizer.reset();
+                    }
                 } else {
                     self.audio_level = 0.0;
                     self.visual_level = 0.0;
+                    self.visualizer.reset();
                 }
+
+                if !suspended {
+                    if self.snow_enabled_and_visible() {
+                        self.snow
+                            .step(dt_secs, self.window_width, self.window_height);
+                    }
+                    self.advance_bg_frame_if_due(now);
+                }
+
                 self.motion.step(now, is_playing, self.visual_level);
+
+                if self.modal.is_none()
+                    && self.exiting_modal.is_some()
+                    && !self.motion.modal_enter.is_active()
+                    && self.motion.modal_enter.value() <= 0.001
+                {
+                    self.exiting_modal = None;
+                }
+
+                if let Some((from, to, entering)) = self.mini_bounds_anim {
+                    let t = self.motion.mini_transition.value().clamp(0.0, 1.0);
+                    if self.motion.mini_transition.is_active() {
+                        let rect = native::interpolate_window_rect(from, to, t);
+                        self.native.set_window_rect_no_activate(rect, entering);
+                    } else {
+                        self.mini_bounds_anim = None;
+                        if entering {
+                            self.native.set_window_rect_no_activate(to, true);
+                            self.native.set_always_on_top(true);
+                        } else {
+                            let _ = self.native.restore_saved_window_bounds();
+                            self.native.set_always_on_top(false);
+                        }
+                    }
+                }
                 Task::none()
             }
             Message::StatusTick => {
@@ -3207,7 +4324,12 @@ impl ScApp {
                 if !show {
                     self.audio_level = 0.0;
                     self.visual_level = 0.0;
+                    self.visualizer.reset();
+                    self.last_anim_tick = None;
                     self.motion.settle_all();
+                } else {
+                    self.window_minimized = false;
+                    self.last_anim_tick = None;
                 }
                 self.native.set_window_visible(show);
                 Task::none()
@@ -3223,6 +4345,13 @@ impl ScApp {
             NativeEvent::MediaPause => self.send_audio(PlayerCommand::Pause),
             NativeEvent::MediaStop => self.send_audio(PlayerCommand::Stop),
             NativeEvent::MediaSeek(pos) => self.update(Message::SeekRequested(pos)),
+            NativeEvent::GlobalLikeTrack => {
+                if let Some(tid) = self.player_snapshot.track.as_ref().map(|t| t.id) {
+                    self.update(Message::ToggleLike(tid))
+                } else {
+                    Task::none()
+                }
+            }
             NativeEvent::TrayQuit => self.update(Message::QuitApp),
         }
     }
@@ -3239,17 +4368,52 @@ impl ScApp {
                 Key::Character(c) if c.eq_ignore_ascii_case("k") && modifiers.command() => {
                     operation::focus(titlebar::search_input_id())
                 }
+                Key::Character(c) if c.eq_ignore_ascii_case("m") && modifiers.command() => {
+                    self.update(Message::ToggleMiniPlayer)
+                }
                 Key::Character(c) if c.as_str() == "," && modifiers.command() => {
                     self.update(Message::OpenSettings)
+                }
+                Key::Character(c)
+                    if (c.as_str() == "?" || (c.as_str() == "/" && modifiers.shift()))
+                        && !modifiers.command()
+                        && !modifiers.alt()
+                        && !self.mini_player_mode =>
+                {
+                    if matches!(self.modal, Some(ActiveModal::Hotkeys)) {
+                        self.update(Message::CloseModal)
+                    } else if self.modal.is_none() {
+                        self.update(Message::OpenHotkeysModal)
+                    } else {
+                        Task::none()
+                    }
+                }
+                Key::Character(c)
+                    if c.eq_ignore_ascii_case("q")
+                        && modifiers.is_empty()
+                        && self.modal.is_none()
+                        && !self.mini_player_mode =>
+                {
+                    self.update(Message::ToggleQueueDrawer)
+                }
+                Key::Character(c)
+                    if c.eq_ignore_ascii_case("e")
+                        && modifiers.is_empty()
+                        && self.modal.is_none()
+                        && !self.mini_player_mode =>
+                {
+                    self.update(Message::ToggleEqPopover)
                 }
                 Key::Named(key::Named::Escape) => {
                     if self.modal.is_some() {
                         self.update(Message::CloseModal)
+                    } else if self.eq_popover_open {
+                        self.update(Message::CloseEqPopover)
                     } else if self.account_menu_open {
-                        self.account_menu_open = false;
-                        Task::none()
+                        self.update(Message::CloseAccountMenu)
                     } else if self.queue_open {
                         self.queue_open = false;
+                        self.motion.set_queue_open(false, Instant::now());
                         Task::none()
                     } else {
                         Task::none()
@@ -3371,6 +4535,7 @@ impl ScApp {
                 self.motion.set_playing(false, false, now);
                 self.audio_level = 0.0;
                 self.visual_level = 0.0;
+                self.visualizer.reset();
                 self.player_snapshot.position = auth.position;
                 if !auth.duration.is_zero() {
                     self.player_snapshot.duration = auth.duration;
@@ -3386,6 +4551,7 @@ impl ScApp {
                 self.motion.set_playing(false, false, now);
                 self.audio_level = 0.0;
                 self.visual_level = 0.0;
+                self.visualizer.reset();
                 self.player_snapshot.position = Duration::ZERO;
                 Task::none()
             }
@@ -3409,6 +4575,7 @@ impl ScApp {
                 self.motion.set_playing(false, false, now);
                 self.audio_level = 0.0;
                 self.visual_level = 0.0;
+                self.visualizer.reset();
                 Task::none()
             }
         }
@@ -3431,6 +4598,7 @@ impl ScApp {
         self.waveform_play_seq = self.waveform_play_seq.wrapping_add(1);
         self.audio_level = 0.0;
         self.visual_level = 0.0;
+        self.visualizer.reset();
         self.player_snapshot.track = Some(track.clone());
         reset_track_progress(
             &mut self.player_snapshot,
@@ -3570,6 +4738,7 @@ impl ScApp {
                 if changed {
                     self.audio_level = 0.0;
                     self.visual_level = 0.0;
+                    self.visualizer.reset();
                     self.player_snapshot.position = Duration::ZERO;
                     self.player_snapshot.duration = seeded_dur;
                     // Only bump waveform_play_seq / re-fetch if PlayTracks didn't already initiate
@@ -3623,6 +4792,10 @@ impl ScApp {
                 self.player_snapshot.track = Some(track.clone());
                 self.player_snapshot.position = position;
                 self.player_snapshot.duration = duration;
+                queue_drawer::record_play_history(
+                    &mut self.play_history,
+                    UiTrack::from_track_info(&track),
+                );
                 self.push_discord_update(&track, true, position, duration);
                 self.native.update_media(SmtcUpdate {
                     track_id: track.id,
@@ -3656,9 +4829,14 @@ impl ScApp {
                 self.motion.set_playing(false, false, Instant::now());
                 self.audio_level = 0.0;
                 self.visual_level = 0.0;
+                self.visualizer.reset();
                 self.player_snapshot.track = Some(track.clone());
                 self.player_snapshot.position = position;
                 self.player_snapshot.duration = duration;
+                queue_drawer::record_play_history(
+                    &mut self.play_history,
+                    UiTrack::from_track_info(&track),
+                );
                 self.discord.clear();
                 self.native.update_media(SmtcUpdate {
                     track_id: track.id,
@@ -3681,6 +4859,7 @@ impl ScApp {
                 self.motion.set_playing(false, false, Instant::now());
                 self.audio_level = 0.0;
                 self.visual_level = 0.0;
+                self.visualizer.reset();
                 self.player_snapshot.position = Duration::ZERO;
                 self.discord.clear();
                 self.native.clear_media();
@@ -3692,6 +4871,7 @@ impl ScApp {
                 self.motion.set_playing(false, false, Instant::now());
                 self.audio_level = 0.0;
                 self.visual_level = 0.0;
+                self.visualizer.reset();
                 self.discord.clear();
                 self.native.clear_media();
                 Task::none()
@@ -3793,6 +4973,7 @@ impl ScApp {
                 self.motion.set_playing(false, false, Instant::now());
                 self.audio_level = 0.0;
                 self.visual_level = 0.0;
+                self.visualizer.reset();
                 self.discord.clear();
                 self.native.clear_media();
                 self.show_toast(redact_credentials_in_text(&message), None, false, true)
@@ -3816,7 +4997,7 @@ impl ScApp {
     }
 
     fn view(&self) -> Element<'_, Message> {
-        let pal = AppPalette::for_mode(self.theme_mode);
+        let pal = self.active_palette();
         let bar = titlebar::view(
             &self.search_query,
             !self.history_back.is_empty(),
@@ -3980,8 +5161,8 @@ impl ScApp {
 
         let route_p = self.motion.route_enter.value().clamp(0.0, 1.0);
         let stage_inner: Element<'_, Message> = if route_p < 0.999 {
-            let offset_top = 10.0 * (1.0 - route_p);
-            let scrim_a = 0.32 * (1.0 - route_p);
+            let offset_top = 6.0 * (1.0 - route_p);
+            let scrim_a = 0.38 * (1.0 - route_p);
             let shifted = iced::widget::container(main_content)
                 .width(Length::Fill)
                 .height(Length::Fill)
@@ -4006,11 +5187,97 @@ impl ScApp {
             main_content
         };
 
-        let stage = iced::widget::container(stage_inner)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .clip(true)
-            .style(move |_| theme::canvas_bg(pal));
+        let stage = if pal.has_backdrop {
+            iced::widget::container(stage_inner)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .clip(true)
+        } else {
+            iced::widget::container(stage_inner)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .clip(true)
+                .style(move |_| theme::canvas_bg(pal))
+        };
+
+        let is_liked = active_id.is_some_and(|id| self.liked_ids.contains(&id));
+
+        if self.mini_player_mode {
+            let mut mini_layers: Vec<Element<'_, Message>> = Vec::with_capacity(5);
+            if pal.has_backdrop {
+                mini_layers.push(
+                    iced::widget::container(iced::widget::space::horizontal())
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .style(move |_| theme::canvas_bg(pal))
+                        .into(),
+                );
+                if let Some(frame) = self.bg_frames.get(self.bg_frame_idx) {
+                    mini_layers.push(
+                        Image::new(frame.handle.clone())
+                            .width(Length::Fill)
+                            .height(Length::Fill)
+                            .content_fit(ContentFit::Cover)
+                            .filter_method(FilterMethod::Linear)
+                            .into(),
+                    );
+                    let dim = self.effective_bg_dim().max(0.68);
+                    let base = pal.canvas;
+                    mini_layers.push(
+                        iced::widget::container(iced::widget::space::horizontal())
+                            .width(Length::Fill)
+                            .height(Length::Fill)
+                            .style(move |_| iced::widget::container::Style {
+                                background: Some(
+                                    iced::Color::from_rgba(base.r, base.g, base.b, dim).into(),
+                                ),
+                                ..Default::default()
+                            })
+                            .into(),
+                    );
+                }
+                if let Some(ref glow) = self.canvas_glow_handle {
+                    mini_layers.push(canvas_widgets::canvas_ambient_glow_layer(glow));
+                }
+            }
+            mini_layers.push(mini_player::view(
+                &self.player_snapshot,
+                &self.waveform_peaks,
+                waveform_energy,
+                self.effective_visualizer_mode(),
+                &self.visualizer,
+                &self.artwork,
+                is_liked,
+                &self.motion,
+                pal,
+            ));
+            let mini_reveal = self.motion.mini_reveal.value().clamp(0.0, 1.0);
+            if mini_reveal < 0.999 {
+                let fade_a = (1.0 - mini_reveal) * 0.65;
+                mini_layers.push(
+                    iced::widget::container(iced::widget::space::horizontal())
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .style(move |_| iced::widget::container::Style {
+                            background: Some(
+                                iced::Color::from_rgba(
+                                    pal.canvas.r,
+                                    pal.canvas.g,
+                                    pal.canvas.b,
+                                    fade_a,
+                                )
+                                .into(),
+                            ),
+                            ..Default::default()
+                        })
+                        .into(),
+                );
+            }
+            return iced::widget::Stack::with_children(mini_layers)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into();
+        }
 
         let mut middle = iced::widget::row![nav, stage].height(Length::Fill);
         let q_frac = self.motion.queue_slide.value().clamp(0.0, 1.0);
@@ -4018,8 +5285,11 @@ impl ScApp {
             let clipped_w = (296.0 * q_frac).round().max(1.0);
             middle = middle.push(canvas_widgets::clipped_slide(
                 queue_drawer::view(
+                    self.queue_tab,
                     &self.queue_tracks,
                     self.queue_current_index,
+                    &self.play_history,
+                    self.saving_queue_playlist,
                     &self.artwork,
                     pal,
                 ),
@@ -4028,17 +5298,20 @@ impl ScApp {
             ));
         }
 
-        let is_liked = active_id.is_some_and(|id| self.liked_ids.contains(&id));
         let is_drm = self.player_snapshot.state == PlayerState::DrmBlocked
             || active_id.is_some_and(|id| self.unavailable_tracks.contains_key(&id));
         let dock = player_dock::view(
             &self.player_snapshot,
             &self.waveform_peaks,
             waveform_energy,
+            self.effective_visualizer_mode(),
+            &self.visualizer,
             &self.artwork,
             is_liked,
             is_drm,
             self.queue_open,
+            self.eq_enabled,
+            self.eq_popover_open,
             active_author_id,
             self.volume,
             self.muted,
@@ -4046,21 +5319,94 @@ impl ScApp {
             pal,
         );
 
-        let shell = iced::widget::container(
-            iced::widget::column![bar, middle, dock]
-                .width(Length::Fill)
-                .height(Length::Fill),
-        )
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .style(move |_| theme::canvas_bg(pal));
+        let shell = if pal.has_backdrop {
+            iced::widget::container(
+                iced::widget::column![bar, middle, dock]
+                    .width(Length::Fill)
+                    .height(Length::Fill),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+        } else {
+            iced::widget::container(
+                iced::widget::column![bar, middle, dock]
+                    .width(Length::Fill)
+                    .height(Length::Fill),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(move |_| theme::canvas_bg(pal))
+        };
 
-        let mut layers: Vec<Element<'_, Message>> = vec![shell.into()];
+        let mut layers: Vec<Element<'_, Message>> = Vec::with_capacity(6);
+        if pal.has_backdrop {
+            // Solid base layer behind wallpaper/scrim/glow so transparent areas stay theme-pure.
+            layers.push(
+                iced::widget::container(iced::widget::space::horizontal())
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .style(move |_| theme::canvas_bg(pal))
+                    .into(),
+            );
+            if let Some(frame) = self.bg_frames.get(self.bg_frame_idx) {
+                layers.push(
+                    Image::new(frame.handle.clone())
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .content_fit(ContentFit::Cover)
+                        .filter_method(FilterMethod::Linear)
+                        .into(),
+                );
+                let dim = self.effective_bg_dim();
+                if dim > 0.001 {
+                    let base = pal.canvas;
+                    layers.push(
+                        iced::widget::container(iced::widget::space::horizontal())
+                            .width(Length::Fill)
+                            .height(Length::Fill)
+                            .style(move |_| iced::widget::container::Style {
+                                background: Some(
+                                    iced::Color::from_rgba(base.r, base.g, base.b, dim).into(),
+                                ),
+                                ..Default::default()
+                            })
+                            .into(),
+                    );
+                }
+            }
+            if let Some(ref glow) = self.canvas_glow_handle {
+                layers.push(canvas_widgets::canvas_ambient_glow_layer(glow));
+            }
+        }
+        layers.push(shell.into());
 
-        if self.account_menu_open
+        let acct_p = self.motion.account_menu.value().clamp(0.0, 1.0);
+        if (self.account_menu_open || acct_p > 0.005)
             && let Some(ref user) = self.user
         {
-            layers.push(modals::view_account_menu(user, pal));
+            layers.push(modals::view_account_menu(
+                user,
+                acct_p,
+                self.account_menu_open,
+                pal,
+            ));
+        }
+
+        let eq_p = self.motion.eq_popover.value().clamp(0.0, 1.0);
+        if !self.mini_player_mode && (self.eq_popover_open || eq_p > 0.005) {
+            layers.push(modals::view_eq_popover(
+                modals::EqPopoverView {
+                    enabled: self.eq_enabled,
+                    enabled_thumb: self.motion.eq_toggle_pos.value(),
+                    preset: self.eq_preset,
+                    bands_db: self.eq_bands_db,
+                    volume_normalization: self.volume_normalization,
+                    norm_thumb: self.motion.norm_toggle_pos.value(),
+                    progress: eq_p,
+                    interactive: self.eq_popover_open,
+                },
+                pal,
+            ));
         }
 
         if let Some(ref toast) = self.toast {
@@ -4080,7 +5426,13 @@ impl ScApp {
             layers.push(toast_overlay.into());
         }
 
-        if let Some(ref modal) = self.modal {
+        let modal_p = self.motion.modal_enter.value().clamp(0.0, 1.0);
+        let display_modal = self.modal.as_ref().or_else(|| {
+            (modal_p > 0.005)
+                .then_some(self.exiting_modal.as_ref())
+                .flatten()
+        });
+        if let Some(modal) = display_modal {
             let target_track_id = match modal {
                 ActiveModal::AddToPlaylist(id) => *id,
                 _ => 0,
@@ -4095,7 +5447,25 @@ impl ScApp {
                     error: self.auth_error.as_deref(),
                 },
                 modals::SettingsModalView {
+                    search_query: &self.settings_search,
                     theme: self.draft_theme,
+                    accent_preset: self.draft_accent_preset,
+                    custom_bg_path: self.draft_custom_bg_path.as_deref(),
+                    bg_loading: self.bg_loading,
+                    bg_status_note: self.bg_status_note.as_deref(),
+                    bg_dim: self.draft_bg_dim,
+                    bg_blur: self.draft_bg_blur,
+                    panel_opacity: self.draft_panel_opacity,
+                    bg_auto_accent: self.draft_bg_auto_accent,
+                    ambient_glow_intensity: self.draft_ambient_glow_intensity,
+                    snow_mode: self.draft_snow_mode,
+                    visualizer_mode: self.draft_visualizer_mode,
+                    eq_enabled: self.eq_enabled,
+                    eq_preset: self.eq_preset,
+                    volume_normalization: self.volume_normalization,
+                    global_hotkeys_enabled: self.draft_global_hotkeys,
+                    cache_usage: self.cache_usage,
+                    cache_clearing: self.cache_clearing,
                     proxy_enabled: self.draft_proxy_enabled,
                     proxy_url: &self.draft_proxy_url,
                     proxy_revealed: self.draft_proxy_revealed,
@@ -4122,6 +5492,8 @@ impl ScApp {
                     theme_seg_pos: self.motion.theme_seg_pos.value(),
                     proxy_seg_pos: self.motion.proxy_seg_pos.value(),
                     update_checking: self.update_checking,
+                    update_installing: self.update_installing,
+                    update_status_msg: self.update_status_msg.as_deref(),
                     available_update: self.available_update.as_ref(),
                     update_error: self.update_error.as_deref(),
                     error: self.settings_error.as_deref(),
@@ -4155,15 +5527,76 @@ impl ScApp {
                     error: self.edit_profile_error.as_deref(),
                 },
                 &self.artwork,
-                self.motion.modal_enter.value(),
+                modal_p,
+                self.modal.is_some(),
                 pal,
             ));
+        }
+
+        let mini_reveal = self.motion.mini_reveal.value().clamp(0.0, 1.0);
+        if mini_reveal < 0.999 {
+            let fade_a = (1.0 - mini_reveal) * 0.55;
+            layers.push(
+                iced::widget::container(iced::widget::space::horizontal())
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .style(move |_| iced::widget::container::Style {
+                        background: Some(
+                            iced::Color::from_rgba(
+                                pal.canvas.r,
+                                pal.canvas.g,
+                                pal.canvas.b,
+                                fade_a,
+                            )
+                            .into(),
+                        ),
+                        ..Default::default()
+                    })
+                    .into(),
+            );
+        }
+
+        if self.snow_enabled_and_visible() {
+            layers.push(effects::snow_overlay(&self.snow));
         }
 
         iced::widget::Stack::with_children(layers)
             .width(Length::Fill)
             .height(Length::Fill)
             .into()
+    }
+
+    fn snow_enabled_and_visible(&self) -> bool {
+        !self.mini_player_mode
+            && self.mini_bounds_anim.is_none()
+            && !self.motion.mini_transition.is_active()
+            && self.snow.is_active()
+    }
+
+    fn persist_dsp_settings(&self) -> Task<Message> {
+        let eq_enabled = self.eq_enabled;
+        let eq_preset = self.eq_preset;
+        let eq_bands_db = self.eq_bands_db;
+        let volume_normalization = self.volume_normalization;
+        let next = if let Ok(mut guard) = self.settings.write() {
+            guard.eq_enabled = eq_enabled;
+            guard.eq_preset = eq_preset;
+            guard.eq_bands_db = eq_bands_db;
+            guard.volume_normalization = volume_normalization;
+            guard.validate_and_sanitize();
+            guard.clone()
+        } else {
+            return Task::none();
+        };
+        let Some(path) = self.settings_path.clone() else {
+            return Task::none();
+        };
+        Task::perform(
+            async move {
+                let _ = AppSettings::save_to_path_async(path, next).await;
+            },
+            |()| Message::Noop,
+        )
     }
 
     fn lookup_active_author_id(&self, active_id: Option<u64>) -> Option<u64> {
@@ -4224,6 +5657,164 @@ impl ScApp {
         });
     }
 
+    fn effective_theme_mode(&self) -> ThemeMode {
+        if matches!(self.modal, Some(ActiveModal::Settings)) {
+            self.draft_theme
+        } else {
+            self.theme_mode
+        }
+    }
+
+    fn effective_accent_preset(&self) -> AccentPreset {
+        if matches!(self.modal, Some(ActiveModal::Settings)) {
+            self.draft_accent_preset
+        } else {
+            self.accent_preset
+        }
+    }
+
+    fn effective_bg_dim(&self) -> f32 {
+        if matches!(self.modal, Some(ActiveModal::Settings)) {
+            self.draft_bg_dim
+        } else {
+            self.bg_dim
+        }
+    }
+
+    fn effective_panel_opacity(&self) -> f32 {
+        if matches!(self.modal, Some(ActiveModal::Settings)) {
+            self.draft_panel_opacity
+        } else {
+            self.panel_opacity
+        }
+    }
+
+    fn effective_bg_auto_accent(&self) -> bool {
+        if matches!(self.modal, Some(ActiveModal::Settings)) {
+            self.draft_bg_auto_accent
+        } else {
+            self.bg_auto_accent
+        }
+    }
+
+    fn effective_ambient_glow_intensity(&self) -> f32 {
+        if matches!(self.modal, Some(ActiveModal::Settings)) {
+            self.draft_ambient_glow_intensity
+        } else {
+            self.ambient_glow_intensity
+        }
+    }
+
+    fn effective_visualizer_mode(&self) -> VisualizerMode {
+        if matches!(self.modal, Some(ActiveModal::Settings)) {
+            self.draft_visualizer_mode
+        } else {
+            self.visualizer_mode
+        }
+    }
+
+    fn target_accent_gradient(&self) -> AccentGradient {
+        if self.effective_bg_auto_accent()
+            && !self.bg_frames.is_empty()
+            && let Some((s, e)) = self.bg_accent_gradient
+        {
+            return AccentGradient::from_rgb_pair(s, e);
+        }
+        match self.effective_accent_preset() {
+            AccentPreset::AdaptiveCoverGlow => self
+                .cover_gradient
+                .map(|(s, e)| AccentGradient::from_rgb_pair(s, e))
+                .unwrap_or(AccentGradient::CORAL_RED),
+            preset => AccentGradient::from_preset(preset),
+        }
+    }
+
+    fn active_palette(&self) -> AppPalette {
+        let (s, e) = self.motion.current_accent_rgb();
+        let has_custom_bg = !self.bg_frames.is_empty();
+        let has_backdrop = has_custom_bg || self.canvas_glow_handle.is_some();
+        AppPalette::for_mode_and_options(
+            self.effective_theme_mode(),
+            AccentGradient::from_rgb_pair(s, e),
+            self.effective_panel_opacity(),
+            has_custom_bg,
+            has_backdrop,
+        )
+    }
+
+    fn sync_accent_and_icons(&mut self, animate: bool) {
+        let target = self.target_accent_gradient();
+        let (s, e) = target.to_rgb_pair();
+        if animate {
+            self.motion.set_accent_target(s, e, Instant::now());
+        } else {
+            self.motion.snap_accent(s, e);
+        }
+        if self.effective_accent_preset() != AccentPreset::AdaptiveCoverGlow
+            && self.player_snapshot.track.is_none()
+        {
+            self.set_ambient_color(target.ambient_rgb());
+        }
+        self.rebuild_canvas_glow_texture();
+        let (su8, eu8) = target.to_rgb_u8();
+        self.native.update_app_icon(su8, eu8);
+    }
+
+    fn rebuild_canvas_glow_texture(&mut self) {
+        let intensity = self.effective_ambient_glow_intensity();
+        if intensity <= 0.001 {
+            self.canvas_glow_handle = None;
+        } else {
+            let (s, e) = self.target_accent_gradient().to_rgb_pair();
+            self.canvas_glow_handle = Some(canvas_widgets::build_canvas_ambient_glow_texture(
+                s, e, intensity,
+            ));
+        }
+    }
+
+    fn spawn_load_background(&mut self, path: Option<String>, blur_px: u8) -> Task<Message> {
+        self.bg_load_seq = self.bg_load_seq.wrapping_add(1);
+        let seq = self.bg_load_seq;
+        let Some(p) = path else {
+            self.bg_frames.clear();
+            self.bg_frame_idx = 0;
+            self.bg_accent_gradient = None;
+            self.bg_loading = false;
+            self.bg_status_note = None;
+            self.bg_loaded_blur = 0;
+            self.sync_accent_and_icons(true);
+            return Task::none();
+        };
+        self.bg_loading = true;
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    background::load_background_from_path(std::path::Path::new(&p), blur_px)
+                })
+                .await
+                .unwrap_or_else(|e| Err(format!("Background decode task failed: {e}")))
+            },
+            move |result| Message::CustomBackgroundLoaded {
+                seq,
+                blur_px,
+                result,
+            },
+        )
+    }
+
+    fn advance_bg_frame_if_due(&mut self, now: Instant) {
+        if self.bg_frames.len() <= 1 || now < self.bg_next_frame_at {
+            return;
+        }
+        self.bg_frame_idx = (self.bg_frame_idx + 1) % self.bg_frames.len();
+        let delay = self
+            .bg_frames
+            .get(self.bg_frame_idx)
+            .map(|f| f.delay)
+            .unwrap_or(Duration::from_millis(100));
+        self.bg_next_frame_at = now + delay;
+    }
+
     fn set_ambient_color(&mut self, rgb: [f32; 3]) {
         let delta = (self.ambient_color[0] - rgb[0]).abs()
             + (self.ambient_color[1] - rgb[1]).abs()
@@ -4235,7 +5826,7 @@ impl ScApp {
     }
 
     fn rebuild_glow_texture(&mut self) {
-        let peak = AppPalette::for_mode(self.theme_mode).glow_alpha;
+        let peak = AppPalette::for_mode(self.effective_theme_mode()).glow_alpha;
         self.glow_handle = canvas_widgets::build_ambient_glow_texture(self.ambient_color, peak);
     }
 
@@ -4244,8 +5835,19 @@ impl ScApp {
         if let Some(ref art_url) = track.artwork_url {
             if let Some(accent) = self.artwork.peek_accent(art_url) {
                 self.set_ambient_color(accent);
+                if let Some(grad) = self.artwork.peek_gradient(art_url) {
+                    self.cover_gradient = Some(grad);
+                    if self.effective_accent_preset() == AccentPreset::AdaptiveCoverGlow {
+                        self.sync_accent_and_icons(true);
+                    }
+                }
             } else {
                 tasks.push(self.queue_artwork_fetches_dim(vec![art_url.clone()], DIM_HERO));
+            }
+        } else {
+            self.cover_gradient = None;
+            if self.effective_accent_preset() == AccentPreset::AdaptiveCoverGlow {
+                self.sync_accent_and_icons(true);
             }
         }
         if self.waveform_track_id != Some(track.id) {
@@ -4307,9 +5909,25 @@ impl ScApp {
     }
 
     fn open_settings_modal(&mut self, open_advanced: bool) -> Task<Message> {
+        let now = Instant::now();
         self.account_menu_open = false;
+        self.motion.set_account_menu_open(false, now);
+        self.eq_popover_open = false;
+        self.motion.set_eq_popover_open(false, now);
+        self.exiting_modal = None;
+        self.settings_search.clear();
         if let Ok(s) = self.settings.read() {
             self.draft_theme = s.theme;
+            self.draft_accent_preset = s.accent_preset;
+            self.draft_custom_bg_path = s.custom_bg_path.clone();
+            self.draft_bg_dim = s.bg_dim;
+            self.draft_bg_blur = s.bg_blur;
+            self.draft_panel_opacity = s.panel_opacity;
+            self.draft_bg_auto_accent = s.bg_auto_accent;
+            self.draft_ambient_glow_intensity = s.ambient_glow_intensity;
+            self.draft_snow_mode = s.snow_mode;
+            self.draft_visualizer_mode = s.visualizer_mode;
+            self.draft_global_hotkeys = s.global_hotkeys_enabled;
             self.draft_proxy_enabled = s.proxy_enabled;
             self.draft_proxy_url = s.proxy_url.clone();
             self.draft_discord_enabled = s.discord_rpc_enabled;
@@ -4317,6 +5935,7 @@ impl ScApp {
             self.draft_ytdlp_fallback = s.ytdlp_fallback_enabled;
             self.draft_audio_device = s.audio_device.clone();
         }
+        self.draft_imported_bg_paths.clear();
         self.motion
             .theme_seg_pos
             .snap(if self.draft_theme == ThemeMode::Amoled {
@@ -4334,21 +5953,29 @@ impl ScApp {
         self.audio_devices = list_output_devices();
         self.settings_error = None;
         self.proxy_test_result = None;
+        self.cache_usage = None;
         self.modal = Some(ActiveModal::Settings);
         self.motion.start_modal_enter(Instant::now());
-        Task::perform(
-            async move {
-                tokio::task::spawn_blocking(probe_ytdlp)
-                    .await
-                    .unwrap_or(YtdlpStatus {
-                        available: false,
-                        path: None,
-                        version: None,
-                        source: None,
-                    })
-            },
-            Message::YtdlpProbed,
-        )
+        let cache = Arc::clone(&self.media_cache);
+        Task::batch([
+            Task::perform(
+                async move {
+                    tokio::task::spawn_blocking(probe_ytdlp)
+                        .await
+                        .unwrap_or(YtdlpStatus {
+                            available: false,
+                            path: None,
+                            version: None,
+                            source: None,
+                        })
+                },
+                Message::YtdlpProbed,
+            ),
+            Task::perform(
+                async move { cache.calculate_usage().await },
+                Message::CacheUsageLoaded,
+            ),
+        ])
     }
 
     fn show_datadome_toast(&mut self, message: &str) -> Task<Message> {
@@ -4692,11 +6319,10 @@ fn is_allowed_external_url(raw: &str) -> bool {
     lower == "soundcloud.com" || lower.ends_with(".soundcloud.com")
 }
 
-fn load_window_icon() -> Option<window::Icon> {
-    let img = image::load_from_memory(APP_ICON_PNG).ok()?;
-    let rgba = img.to_rgba8();
-    let (w, h) = rgba.dimensions();
-    window::icon::from_rgba(rgba.into_raw(), w, h).ok()
+fn load_window_icon(preset: AccentPreset) -> Option<window::Icon> {
+    let (s, e) = AccentGradient::from_preset(preset).to_rgb_u8();
+    let rgba = native::render_gradient_app_icon_rgba(s, e, 64)?;
+    window::icon::from_rgba(rgba, 64, 64).ok()
 }
 
 /// Launches the native `iced` desktop window.
@@ -4728,6 +6354,7 @@ pub fn run() -> iced::Result {
         None => AppSettings::default(),
     };
 
+    let initial_icon_preset = loaded_settings.accent_preset;
     let settings_arc = Arc::new(RwLock::new(loaded_settings));
     let mut startup_proxy_fallback = false;
     let sc_client = match SoundCloudClient::new(Arc::clone(&settings_arc), settings_path.clone()) {
@@ -4796,10 +6423,21 @@ pub fn run() -> iced::Result {
         min_size: Some(Size::new(860.0, 540.0)),
         position: window::Position::Centered,
         decorations: false,
-        icon: load_window_icon(),
+        icon: load_window_icon(initial_icon_preset),
         ..Default::default()
     })
     .run()
+}
+
+fn apply_eq_preset(
+    preset: EqPreset,
+    enabled: &mut bool,
+    active_preset: &mut EqPreset,
+    bands_db: &mut [f32; 5],
+) {
+    *active_preset = preset;
+    *bands_db = preset.gains_db();
+    *enabled = true;
 }
 
 #[cfg(test)]
@@ -4975,5 +6613,41 @@ mod tests {
             decide_drm_skip(0, 3, Some(1), false, RepeatMode::Off),
             DrmSkipDecision::SkipNext { new_streak: 1 }
         );
+    }
+
+    #[test]
+    fn eq_preset_and_settings_sync_roundtrip() -> Result<(), serde_json::Error> {
+        let mut settings = AppSettings::default();
+        let mut eq_enabled = settings.eq_enabled;
+        let mut eq_preset = settings.eq_preset;
+        let mut eq_bands = settings.eq_bands_db;
+
+        apply_eq_preset(
+            EqPreset::BassBoost,
+            &mut eq_enabled,
+            &mut eq_preset,
+            &mut eq_bands,
+        );
+        assert!(eq_enabled);
+        assert_eq!(eq_preset, EqPreset::BassBoost);
+        assert_eq!(eq_bands, EqPreset::BassBoost.gains_db());
+
+        settings.eq_enabled = eq_enabled;
+        settings.eq_preset = eq_preset;
+        settings.eq_bands_db = eq_bands;
+        settings.volume_normalization = true;
+        settings.validate_and_sanitize();
+
+        let json = serde_json::to_string(&settings)?;
+        let parsed: AppSettings = serde_json::from_str(&json)?;
+        assert!(parsed.eq_enabled);
+        assert_eq!(parsed.eq_preset, EqPreset::BassBoost);
+        assert_eq!(parsed.eq_bands_db, EqPreset::BassBoost.gains_db());
+        assert!(parsed.volume_normalization);
+
+        apply_eq_preset(EqPreset::Flat, &mut eq_enabled, &mut eq_preset, &mut eq_bands);
+        assert_eq!(eq_preset, EqPreset::Flat);
+        assert!(eq_bands.iter().all(|g| g.abs() < 1e-6));
+        Ok(())
     }
 }

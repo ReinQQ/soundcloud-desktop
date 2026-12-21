@@ -937,11 +937,24 @@ async fn read_stderr_lossy_capped<R: AsyncRead + Unpin>(mut reader: R, max_bytes
 
 type CacheKey = (u64, u64);
 
+fn proxy_session_fingerprint(proxy_enabled: bool, proxy_url: &str) -> u64 {
+    let mut hasher = Sha256::new();
+    hasher.update(if proxy_enabled { b"1:" } else { b"0:" });
+    if proxy_enabled {
+        hasher.update(proxy_url.trim().as_bytes());
+    }
+    let digest = hasher.finalize();
+    u64::from_le_bytes([
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+    ])
+}
+
 /// Cached, cancellable, zero-shell `yt-dlp` audio-only fallback resolver.
 #[derive(Default)]
 pub struct YtdlpResolver {
     positive_cache: RwLock<HashMap<CacheKey, (YtdlpResolvedAudio, Instant)>>,
     negative_cache: RwLock<HashMap<CacheKey, (String, Instant)>>,
+    direct_stalled_session: RwLock<Option<u64>>,
 }
 
 impl YtdlpResolver {
@@ -951,7 +964,34 @@ impl YtdlpResolver {
         Self::default()
     }
 
-    /// Clears all cached positive and negative entries (called on hot proxy rebuild).
+    /// Returns `true` when direct `googlevideo.com` HTTP fetches already stalled under the
+    /// current `(proxy_enabled, proxy_url)` session so callers can jump straight to `yt-dlp -o -`.
+    #[must_use]
+    pub fn should_prefer_pipe(&self, proxy_enabled: bool, proxy_url: &str) -> bool {
+        let fp = proxy_session_fingerprint(proxy_enabled, proxy_url);
+        self.direct_stalled_session
+            .read()
+            .ok()
+            .is_some_and(|g| *g == Some(fp))
+    }
+
+    /// Marks the active `(proxy_enabled, proxy_url)` session as stalling on direct CDN fetches
+    /// so subsequent `ALT` tracks start immediately via `yt-dlp -o -`.
+    pub fn mark_direct_stalled(&self, proxy_enabled: bool, proxy_url: &str) {
+        let fp = proxy_session_fingerprint(proxy_enabled, proxy_url);
+        if let Ok(mut g) = self.direct_stalled_session.write() {
+            *g = Some(fp);
+        }
+    }
+
+    /// Clears the direct-stall session marker (e.g. when proxy configuration changes).
+    pub fn reset_direct_stall_cache(&self) {
+        if let Ok(mut g) = self.direct_stalled_session.write() {
+            *g = None;
+        }
+    }
+
+    /// Clears all cached positive, negative, and direct-stall entries (called on hot proxy rebuild).
     pub fn clear_cache(&self) {
         if let Ok(mut pos) = self.positive_cache.write() {
             pos.clear();
@@ -959,6 +999,7 @@ impl YtdlpResolver {
         if let Ok(mut neg) = self.negative_cache.write() {
             neg.clear();
         }
+        self.reset_direct_stall_cache();
     }
 
     /// Resolves a matched `symphonia`-compatible audio stream for a confirmed `WidevineDrm` track.
@@ -1508,5 +1549,20 @@ mod tests {
         assert!(!is_valid_youtube_video_id("bad id"));
         assert!(!is_valid_youtube_video_id("../../etc"));
         assert!(!is_valid_youtube_video_id("short"));
+    }
+
+    #[test]
+    fn direct_stall_cache_is_scoped_per_proxy_session_and_resets_on_clear() {
+        let resolver = YtdlpResolver::new();
+        assert!(!resolver.should_prefer_pipe(true, "socks5://127.0.0.1:10808"));
+
+        resolver.mark_direct_stalled(true, "socks5://127.0.0.1:10808");
+        assert!(resolver.should_prefer_pipe(true, "socks5://127.0.0.1:10808"));
+        // Changing proxy URL or disabling proxy automatically invalidates the stall cache.
+        assert!(!resolver.should_prefer_pipe(true, "socks5://127.0.0.1:10809"));
+        assert!(!resolver.should_prefer_pipe(false, "socks5://127.0.0.1:10808"));
+
+        resolver.clear_cache();
+        assert!(!resolver.should_prefer_pipe(true, "socks5://127.0.0.1:10808"));
     }
 }

@@ -55,15 +55,27 @@ jobs:
         shell: pwsh
         run: |
           $ver = "${{ github.ref_name }}"
-          if (-not $ver -or $ver -eq "main") { $ver = "v0.3.0" }
+          if (-not $ver -or $ver -eq "main") { $ver = "v0.3.2" }
           New-Item -ItemType Directory -Force -Path release-dist | Out-Null
           $exe = "target/release/soundcloud-desktop.exe"
           Copy-Item $exe "release-dist/soundcloud-desktop.exe"
           $zip = "release-dist/soundcloud-desktop-$ver-windows-x64.zip"
           Compress-Archive -Path $exe, "release-dist/yt-dlp.exe", "README.md", "LICENSE" -DestinationPath $zip -Force
-          $hashes = Get-FileHash -Path "release-dist/soundcloud-desktop.exe", "release-dist/yt-dlp.exe", $zip -Algorithm SHA256 |
-            ForEach-Object { "$($_.Hash.ToLower())  $([System.IO.Path]::GetFileName($_.Path))" }
-          Set-Content -Path "release-dist/SHA256SUMS.txt" -Value $hashes -Encoding UTF8
+          $artifacts = @(
+            "release-dist/soundcloud-desktop.exe",
+            "release-dist/yt-dlp.exe",
+            $zip
+          ) | Sort-Object { [System.IO.Path]::GetFileName($_) }
+          $lines = foreach ($item in $artifacts) {
+            $hash = (Get-FileHash -Path $item -Algorithm SHA256).Hash.ToLowerInvariant()
+            $name = [System.IO.Path]::GetFileName($item)
+            "$hash  $name"
+          }
+          $manifest = ($lines -join "`n") + "`n"
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+          [System.IO.File]::WriteAllText((Join-Path (Get-Location) "release-dist/SHA256SUMS.txt"), $manifest, $utf8NoBom)
+          Write-Output "Generated deterministic SHA256SUMS.txt:"
+          Write-Output $manifest
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
@@ -76,14 +88,14 @@ jobs:
             Pure native Rust desktop client for SoundCloud built with `iced` (`wgpu`), `symphonia`, `cpal`, and `reqwest` — zero WebView2 and zero Node.js runtime.
 
             ### Highlights
-            - Native playback for Progressive MP3, HLS MP3, and HLS fMP4/AAC streams
+            - Native playback for Progressive MP3, HLS MP3, and HLS fMP4/AAC streams with lock-free 5-band biquad EQ & volume normalization
+            - Unified 2-color SoundCloud Media Kit gradient themes, `Adaptive Cover Glow`, custom backgrounds (static + animated GIF/WebP), Ambient Glow, crystalline snow overlay, and 20-band live PCM visualizer
+            - Compact always-on-top Mini-Player (`Ctrl+M`), upgraded Queue + Play History + Save Queue as Playlist, Hotkeys cheatsheet (`?`), and toggleable Windows Global Hotkeys
             - Interactive waveform scrubbing, comment pins, and comment composer
-            - Multi-protocol proxy support (`HTTP`, `HTTPS`, `SOCKS4`, `SOCKS5`) with credential redaction
-            - Discord Rich Presence (`ActivityType::Listening`), Windows SMTC media keys, and system tray
-            - `Dark Gray` and `AMOLED` themes with dynamic cover ambient glow
-            - Optional SHA-256-verified `yt-dlp.exe` fallback bundled in the `.zip` archive (updatable in `Settings -> PLAYBACK`)
-            - Automatic safe cleanup of legacy v0.1.x–v0.2.x WebView2/Widevine files on first launch (preserves `settings.json`)
-            - Portable single `.exe` and `.zip` archive with SHA-256 checksums
+            - Multi-protocol proxy support (`HTTP`, `HTTPS`, `SOCKS4`, `SOCKS5`) with credential redaction and automatic `datadome` cookie rotation
+            - Discord Rich Presence (`ActivityType::Listening`), Windows SMTC media keys, and dynamic theme-tinted taskbar/tray icon
+            - 1-click SHA-256-verified self-updater backed by `SHA256SUMS.txt`
+            - Portable single `.exe` and `.zip` archive with bundled SHA-256-verified `yt-dlp.exe` fallback
 
             > Widevine DRM tracks fall back to the bundled/optional `yt-dlp` binary when enabled; Go+ and region-blocked tracks remain reported honestly.
           files: |

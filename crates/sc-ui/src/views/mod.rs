@@ -3,6 +3,7 @@
 pub mod common;
 pub mod home;
 pub mod library;
+pub mod mini_player;
 pub mod modals;
 pub mod player_dock;
 pub mod profile;

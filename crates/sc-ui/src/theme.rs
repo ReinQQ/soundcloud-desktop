@@ -1,10 +1,11 @@
 //! Minimalist tonal theme tokens, embedded fonts, and borderless/hairline widget styles.
 
 use crate::motion::lerp_color;
+use iced::gradient;
 use iced::overlay::menu;
-use iced::widget::{button, container, pick_list, scrollable, slider, text_input, toggler};
-use iced::{Background, Border, Color, Font, Shadow, Theme, Vector};
-use sc_core::ThemeMode;
+use iced::widget::{button, container, pick_list, scrollable, slider, text_input};
+use iced::{Background, Border, Color, Font, Gradient, Radians, Shadow, Theme, Vector};
+use sc_core::{AccentPreset, ThemeMode};
 
 /// Embedded regular UI font (`Unbounded`, Latin + Cyrillic).
 pub const UNBOUNDED_REGULAR_BYTES: &[u8] = include_bytes!("../assets/fonts/Unbounded-Regular.ttf");
@@ -49,16 +50,262 @@ pub const FONT_UI_BOLD: Font = Font {
 /// `JetBrains Mono` regular for tabular timestamps, counters, and subtle status labels.
 pub const FONT_MONO: Font = Font::with_name("JetBrains Mono");
 
-/// Restrained brand coral-red accent (`#fa243c`).
-pub const ACCENT_CORAL: Color = Color::from_rgb(250.0 / 255.0, 36.0 / 255.0, 60.0 / 255.0);
-/// Slightly brighter coral hover tint (`#ff3b5c`).
-pub const ACCENT_CORAL_HOVER: Color = Color::from_rgb(1.0, 59.0 / 255.0, 92.0 / 255.0);
-/// Calm green status ink (`#30d158`).
-pub const STATUS_OK: Color = Color::from_rgb(48.0 / 255.0, 209.0 / 255.0, 88.0 / 255.0);
-/// Calm amber status ink (`#ff9f0a`).
-pub const STATUS_WARN: Color = Color::from_rgb(1.0, 159.0 / 255.0, 10.0 / 255.0);
-/// Calm red error ink (`#ff453a`).
-pub const STATUS_ERR: Color = Color::from_rgb(1.0, 69.0 / 255.0, 58.0 / 255.0);
+/// Calm green status ink (`#30D158`).
+pub const STATUS_OK: Color = rgb_u8(0x30, 0xD1, 0x58);
+/// Calm amber status ink (`#FF9F0A`).
+pub const STATUS_WARN: Color = rgb_u8(0xFF, 0x9F, 0x0A);
+/// Calm red error ink (`#FF453A`).
+pub const STATUS_ERR: Color = rgb_u8(0xFF, 0x45, 0x3A);
+
+// ── Official SoundCloud Media Kit Brand Palette (`https://soundcloud.com/company/media-kit/`) ──
+// Primary:
+//   SoundCloud Orange: #FF5500 (255,  85,   0)
+//   White:             #FAFAFA (250, 250, 250)
+//   Black:             #121212 ( 18,  18,  18)
+// Secondary:
+//   Lime:              #DCF400 (220, 244,   0)
+//   Yellow:            #FFB200 (255, 178,   0)
+//   Red:               #EC2E10 (236,  46,  16)
+//   Pink:              #FFA4F3 (255, 164, 243)
+//   Lavender:          #B3A2F2 (179, 162, 242)
+//   Blue:              #4E83DB ( 78, 131, 219)
+//   Beige:             #98826D (152, 130, 109)
+// Neutral Greys:
+//   Grey 01: #272727 · Grey 02: #565656 · Grey 03: #A0A0A0 · Grey 04: #CACACA
+
+/// Official SoundCloud Media Kit Primary Orange (`#FF5500`).
+pub const SC_MEDIA_KIT_ORANGE: Color = rgb_u8(0xFF, 0x55, 0x00);
+/// Official SoundCloud Media Kit Secondary Red (`#EC2E10`).
+pub const SC_MEDIA_KIT_RED: Color = rgb_u8(0xEC, 0x2E, 0x10);
+/// Official SoundCloud Media Kit Secondary Yellow (`#FFB200`).
+pub const SC_MEDIA_KIT_YELLOW: Color = rgb_u8(0xFF, 0xB2, 0x00);
+/// Official SoundCloud Media Kit Secondary Lime (`#DCF400`).
+pub const SC_MEDIA_KIT_LIME: Color = rgb_u8(0xDC, 0xF4, 0x00);
+/// Official SoundCloud Media Kit Secondary Pink (`#FFA4F3`).
+pub const SC_MEDIA_KIT_PINK: Color = rgb_u8(0xFF, 0xA4, 0xF3);
+/// Official SoundCloud Media Kit Secondary Lavender (`#B3A2F2`).
+pub const SC_MEDIA_KIT_LAVENDER: Color = rgb_u8(0xB3, 0xA2, 0xF2);
+/// Official SoundCloud Media Kit Secondary Blue (`#4E83DB`).
+pub const SC_MEDIA_KIT_BLUE: Color = rgb_u8(0x4E, 0x83, 0xDB);
+/// Official SoundCloud Media Kit Secondary Beige (`#98826D`).
+pub const SC_MEDIA_KIT_BEIGE: Color = rgb_u8(0x98, 0x82, 0x6D);
+/// Official SoundCloud Media Kit Black (`#121212`) used for high-contrast ink on bright accents.
+pub const SC_MEDIA_KIT_BLACK: Color = rgb_u8(0x12, 0x12, 0x12);
+/// Signature Coral-Red start stop (`#FF375F`, matching `app-icon.svg`).
+pub const CORAL_START: Color = rgb_u8(0xFF, 0x37, 0x5F);
+/// Signature Coral-Red end stop (`#E01E37`, matching `app-icon.svg`).
+pub const CORAL_END: Color = rgb_u8(0xE0, 0x1E, 0x37);
+
+const fn rgb_u8(r: u8, g: u8, b: u8) -> Color {
+    Color::from_rgb(r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0)
+}
+
+/// Unified 2-color accent gradient (`start` -> `end`) driving waveforms, controls, buttons,
+/// header emblem, and Windows taskbar/tray icons.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AccentGradient {
+    /// Leading (top-left / left) gradient color stop.
+    pub start: Color,
+    /// Trailing (bottom-right / right) gradient color stop.
+    pub end: Color,
+}
+
+impl AccentGradient {
+    /// Signature Coral-Red default gradient (`#FF375F` -> `#E01E37`).
+    pub const CORAL_RED: Self = Self::new(CORAL_START, CORAL_END);
+    /// Official Media Kit Flame gradient (`#FF5500` -> `#EC2E10`).
+    pub const SOUNDCLOUD_FLAME: Self = Self::new(SC_MEDIA_KIT_ORANGE, SC_MEDIA_KIT_RED);
+    /// Official Media Kit Solar Pulse gradient (`#FFB200` -> `#FF5500`).
+    pub const SOLAR_PULSE: Self = Self::new(SC_MEDIA_KIT_YELLOW, SC_MEDIA_KIT_ORANGE);
+    /// Official Media Kit Acid Lime gradient (`#DCF400` -> `#FFB200`).
+    pub const ACID_LIME: Self = Self::new(SC_MEDIA_KIT_LIME, SC_MEDIA_KIT_YELLOW);
+    /// Official Media Kit Neon Bloom gradient (`#FFA4F3` -> `#B3A2F2`).
+    pub const NEON_BLOOM: Self = Self::new(SC_MEDIA_KIT_PINK, SC_MEDIA_KIT_LAVENDER);
+    /// Official Media Kit Electric Iris gradient (`#B3A2F2` -> `#4E83DB`).
+    pub const ELECTRIC_IRIS: Self = Self::new(SC_MEDIA_KIT_LAVENDER, SC_MEDIA_KIT_BLUE);
+    /// Official Media Kit Studio Warmth gradient (`#FF5500` -> `#98826D`).
+    pub const STUDIO_WARMTH: Self = Self::new(SC_MEDIA_KIT_ORANGE, SC_MEDIA_KIT_BEIGE);
+
+    /// Creates a new 2-color accent gradient.
+    #[must_use]
+    pub const fn new(start: Color, end: Color) -> Self {
+        Self { start, end }
+    }
+
+    /// Creates an [`AccentGradient`] from normalized `[r, g, b]` float triples.
+    #[must_use]
+    pub fn from_rgb_pair(start: [f32; 3], end: [f32; 3]) -> Self {
+        Self {
+            start: Color::from_rgb(
+                start[0].clamp(0.0, 1.0),
+                start[1].clamp(0.0, 1.0),
+                start[2].clamp(0.0, 1.0),
+            ),
+            end: Color::from_rgb(
+                end[0].clamp(0.0, 1.0),
+                end[1].clamp(0.0, 1.0),
+                end[2].clamp(0.0, 1.0),
+            ),
+        }
+    }
+
+    /// Returns the curated [`AccentGradient`] for `preset` (`AdaptiveCoverGlow` falls back to `CORAL_RED`).
+    #[must_use]
+    pub const fn from_preset(preset: AccentPreset) -> Self {
+        match preset {
+            AccentPreset::CoralRed | AccentPreset::AdaptiveCoverGlow => Self::CORAL_RED,
+            AccentPreset::SoundCloudFlame => Self::SOUNDCLOUD_FLAME,
+            AccentPreset::SolarPulse => Self::SOLAR_PULSE,
+            AccentPreset::AcidLime => Self::ACID_LIME,
+            AccentPreset::NeonBloom => Self::NEON_BLOOM,
+            AccentPreset::ElectricIris => Self::ELECTRIC_IRIS,
+            AccentPreset::StudioWarmth => Self::STUDIO_WARMTH,
+        }
+    }
+
+    /// Converts both stops to normalized `[r, g, b]` float triples.
+    #[must_use]
+    pub const fn to_rgb_pair(self) -> ([f32; 3], [f32; 3]) {
+        (
+            [self.start.r, self.start.g, self.start.b],
+            [self.end.r, self.end.g, self.end.b],
+        )
+    }
+
+    /// Converts both stops to 8-bit `(r, g, b)` triples for bitmap icon generation.
+    #[must_use]
+    pub fn to_rgb_u8(self) -> ([u8; 3], [u8; 3]) {
+        let to_u8 = |c: Color| {
+            [
+                (c.r.clamp(0.0, 1.0) * 255.0).round() as u8,
+                (c.g.clamp(0.0, 1.0) * 255.0).round() as u8,
+                (c.b.clamp(0.0, 1.0) * 255.0).round() as u8,
+            ]
+        };
+        (to_u8(self.start), to_u8(self.end))
+    }
+
+    /// Samples the gradient at normalized position `t` in `[0.0, 1.0]`.
+    #[must_use]
+    pub fn sample(self, t: f32) -> Color {
+        lerp_color(self.start, self.end, t)
+    }
+
+    /// Smoothly interpolates between `self` and `other` by `t` in `[0.0, 1.0]`.
+    #[must_use]
+    pub fn lerp(self, other: Self, t: f32) -> Self {
+        Self {
+            start: lerp_color(self.start, other.start, t),
+            end: lerp_color(self.end, other.end, t),
+        }
+    }
+
+    /// Balanced solid fallback color (slightly biased toward `start` for crispness).
+    #[must_use]
+    pub fn solid(self) -> Color {
+        self.sample(0.42)
+    }
+
+    /// Soft translucent wash derived from the gradient midpoint.
+    #[must_use]
+    pub fn soft_wash(self, alpha: f32) -> Color {
+        let c = self.solid();
+        Color::from_rgba(c.r, c.g, c.b, alpha.clamp(0.0, 1.0))
+    }
+
+    /// Contrast-safe vibrant accent ink suitable for active titles and labels on AMOLED / Dark Gray.
+    #[must_use]
+    pub fn text_accent(self) -> Color {
+        let base = self.sample(0.35);
+        let lum = relative_luminance(base);
+        if lum >= 0.24 {
+            base
+        } else {
+            // Lift dark saturated hues toward white so text maintains >= 4.5:1 contrast on #131316.
+            let boost = ((0.24 - lum) / 0.24).clamp(0.0, 0.55);
+            lerp_color(base, Color::WHITE, boost)
+        }
+    }
+
+    /// High-contrast foreground text/icon color (`#FFFFFF` or `#121212`) for labels placed ON this gradient.
+    #[must_use]
+    pub fn on_gradient_text(self) -> Color {
+        let avg_lum = 0.5 * (relative_luminance(self.start) + relative_luminance(self.end));
+        if avg_lum > 0.44 {
+            SC_MEDIA_KIT_BLACK
+        } else {
+            Color::WHITE
+        }
+    }
+
+    /// Returns a muted ambient glow RGB tint derived from this gradient.
+    #[must_use]
+    pub fn ambient_rgb(self) -> [f32; 3] {
+        let c = self.sample(0.45);
+        [
+            (c.r * 0.72 + 0.06).clamp(0.05, 0.85),
+            (c.g * 0.72 + 0.05).clamp(0.05, 0.85),
+            (c.b * 0.72 + 0.07).clamp(0.05, 0.85),
+        ]
+    }
+
+    /// Horizontal (`left -> right`) `iced::Gradient` for toggles, sliders, and bars.
+    #[must_use]
+    pub fn linear_horizontal(self) -> Gradient {
+        Gradient::Linear(
+            gradient::Linear::new(Radians(std::f32::consts::FRAC_PI_2))
+                .add_stop(0.0, self.start)
+                .add_stop(1.0, self.end),
+        )
+    }
+
+    /// Diagonal (`top-left -> bottom-right`) `iced::Gradient` for buttons, badges, and logos.
+    #[must_use]
+    pub fn linear_diagonal(self) -> Gradient {
+        Gradient::Linear(
+            gradient::Linear::new(Radians(std::f32::consts::FRAC_PI_4 * 3.0))
+                .add_stop(0.0, self.start)
+                .add_stop(1.0, self.end),
+        )
+    }
+
+    /// Slightly brightened diagonal `iced::Gradient` for hover/pressed states.
+    #[must_use]
+    pub fn linear_diagonal_hover(self) -> Gradient {
+        Gradient::Linear(
+            gradient::Linear::new(Radians(std::f32::consts::FRAC_PI_4 * 3.0))
+                .add_stop(0.0, lerp_color(self.start, Color::WHITE, 0.12))
+                .add_stop(1.0, lerp_color(self.end, Color::WHITE, 0.12)),
+        )
+    }
+
+    /// Dimmed diagonal `iced::Gradient` for disabled primary buttons.
+    #[must_use]
+    pub fn linear_diagonal_disabled(self) -> Gradient {
+        Gradient::Linear(
+            gradient::Linear::new(Radians(std::f32::consts::FRAC_PI_4 * 3.0))
+                .add_stop(0.0, Color::from_rgba(self.start.r, self.start.g, self.start.b, 0.42))
+                .add_stop(1.0, Color::from_rgba(self.end.r, self.end.g, self.end.b, 0.42)),
+        )
+    }
+}
+
+fn srgb_channel_to_linear(c: f32) -> f32 {
+    let v = c.clamp(0.0, 1.0);
+    if v <= 0.04045 {
+        v / 12.92
+    } else {
+        ((v + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// Computes WCAG 2.1 relative luminance (`0.0..=1.0`) for an sRGB [`Color`].
+#[must_use]
+pub fn relative_luminance(c: Color) -> f32 {
+    0.2126 * srgb_channel_to_linear(c.r)
+        + 0.7152 * srgb_channel_to_linear(c.g)
+        + 0.0722 * srgb_channel_to_linear(c.b)
+}
 
 /// Complete tonal palette for a [`ThemeMode`].
 #[derive(Debug, Clone, Copy)]
@@ -103,9 +350,15 @@ pub struct AppPalette {
     pub text_secondary: Color,
     /// Muted hint / metadata ink.
     pub text_muted: Color,
-    /// Brand coral-red micro-accent.
+    /// Active unified 2-color accent gradient.
+    pub accent_gradient: AccentGradient,
+    /// Solid fallback accent derived from [`Self::accent_gradient`].
     pub accent: Color,
-    /// Soft coral wash.
+    /// Contrast-safe accent ink for active track titles and labels on dark surfaces.
+    pub accent_text: Color,
+    /// Contrast-safe foreground text/icon color (`#FFFFFF` or `#121212`) on primary gradient buttons.
+    pub on_accent: Color,
+    /// Soft translucent wash derived from [`Self::accent_gradient`].
     pub accent_soft: Color,
     /// Maximum ambient glow opacity for hero headers (`<= 0.07` Dark Gray, `<= 0.05` AMOLED).
     pub glow_alpha: f32,
@@ -117,12 +370,23 @@ pub struct AppPalette {
     pub segment_active: Color,
     /// Tooltip surface fill.
     pub tooltip_bg: Color,
+    /// `true` when a custom wallpaper or full-window ambient glow backdrop is rendered behind `stage`.
+    pub has_backdrop: bool,
 }
 
 impl AppPalette {
-    /// Returns the curated minimalist palette for `mode`.
+    /// Returns the curated minimalist palette for `mode` using the default Coral-Red gradient.
     #[must_use]
-    pub const fn for_mode(mode: ThemeMode) -> Self {
+    pub fn for_mode(mode: ThemeMode) -> Self {
+        Self::for_mode_and_gradient(mode, AccentGradient::CORAL_RED)
+    }
+
+    /// Returns the curated minimalist palette for `mode` paired with `accent_gradient`.
+    #[must_use]
+    pub fn for_mode_and_gradient(mode: ThemeMode, accent_gradient: AccentGradient) -> Self {
+        let accent = accent_gradient.solid();
+        let accent_text = accent_gradient.text_accent();
+        let on_accent = accent_gradient.on_gradient_text();
         match mode {
             ThemeMode::DarkGray => Self {
                 canvas: Color::from_rgb(0x13 as f32 / 255.0, 0x13 as f32 / 255.0, 0x16 as f32 / 255.0),
@@ -145,13 +409,17 @@ impl AppPalette {
                 text_primary: Color::from_rgb(0xf4 as f32 / 255.0, 0xf4 as f32 / 255.0, 0xf6 as f32 / 255.0),
                 text_secondary: Color::from_rgb(0x9a as f32 / 255.0, 0x9a as f32 / 255.0, 0xa4 as f32 / 255.0),
                 text_muted: Color::from_rgb(0x64 as f32 / 255.0, 0x64 as f32 / 255.0, 0x6f as f32 / 255.0),
-                accent: ACCENT_CORAL,
-                accent_soft: Color::from_rgba(250.0 / 255.0, 36.0 / 255.0, 60.0 / 255.0, 0.12),
+                accent_gradient,
+                accent,
+                accent_text,
+                on_accent,
+                accent_soft: accent_gradient.soft_wash(0.13),
                 glow_alpha: 0.065,
                 scrim_alpha: 0.72,
                 segment_track: Color::from_rgb(0x11 as f32 / 255.0, 0x11 as f32 / 255.0, 0x14 as f32 / 255.0),
                 segment_active: Color::from_rgb(0x28 as f32 / 255.0, 0x28 as f32 / 255.0, 0x30 as f32 / 255.0),
                 tooltip_bg: Color::from_rgb(0x1e as f32 / 255.0, 0x1e as f32 / 255.0, 0x24 as f32 / 255.0),
+                has_backdrop: false,
             },
             ThemeMode::Amoled => Self {
                 canvas: Color::BLACK,
@@ -174,15 +442,51 @@ impl AppPalette {
                 text_primary: Color::from_rgb(0xf4 as f32 / 255.0, 0xf4 as f32 / 255.0, 0xf6 as f32 / 255.0),
                 text_secondary: Color::from_rgb(0x9a as f32 / 255.0, 0x9a as f32 / 255.0, 0xa4 as f32 / 255.0),
                 text_muted: Color::from_rgb(0x64 as f32 / 255.0, 0x64 as f32 / 255.0, 0x6f as f32 / 255.0),
-                accent: ACCENT_CORAL,
-                accent_soft: Color::from_rgba(250.0 / 255.0, 36.0 / 255.0, 60.0 / 255.0, 0.14),
+                accent_gradient,
+                accent,
+                accent_text,
+                on_accent,
+                accent_soft: accent_gradient.soft_wash(0.15),
                 glow_alpha: 0.048,
                 scrim_alpha: 0.88,
                 segment_track: Color::BLACK,
                 segment_active: Color::from_rgb(0x14 as f32 / 255.0, 0x14 as f32 / 255.0, 0x19 as f32 / 255.0),
                 tooltip_bg: Color::from_rgb(0x0a as f32 / 255.0, 0x0a as f32 / 255.0, 0x0d as f32 / 255.0),
+                has_backdrop: false,
             },
         }
+    }
+
+    /// Returns the curated minimalist palette for `mode` paired with `accent_gradient`,
+    /// optional translucent `panel_opacity` (`0.35..=1.0`), `has_custom_bg`, and `has_backdrop`.
+    #[must_use]
+    pub fn for_mode_and_options(
+        mode: ThemeMode,
+        accent_gradient: AccentGradient,
+        panel_opacity: f32,
+        has_custom_bg: bool,
+        has_backdrop: bool,
+    ) -> Self {
+        let mut pal = Self::for_mode_and_gradient(mode, accent_gradient);
+        pal.has_backdrop = has_backdrop;
+        if has_custom_bg {
+            let op = panel_opacity.clamp(0.35, 1.0);
+            let card_op = (op * 0.92).clamp(0.30, 0.98);
+            let modal_op = op.max(0.78).clamp(0.78, 0.98);
+            let with_a = |c: Color, a: f32| Color::from_rgba(c.r, c.g, c.b, a);
+            pal.panel = with_a(pal.panel, op);
+            pal.surface = with_a(pal.surface, card_op);
+            pal.surface_hover = with_a(pal.surface_hover, (card_op + 0.08).min(0.98));
+            pal.drawer_bg = with_a(pal.drawer_bg, op.max(0.72));
+            pal.modal_bg = with_a(pal.modal_bg, modal_op);
+            pal.toast_bg = with_a(pal.toast_bg, modal_op);
+            pal.menu_bg = with_a(pal.menu_bg, modal_op);
+            pal.tooltip_bg = with_a(pal.tooltip_bg, modal_op);
+            pal.input_bg = with_a(pal.input_bg, op.max(0.68));
+            pal.control_bg = with_a(pal.control_bg, op.max(0.68));
+            pal.segment_track = with_a(pal.segment_track, op.max(0.62));
+        }
+        pal
     }
 
     /// Builds an [`iced::Theme`] backed by this palette.
@@ -337,13 +641,16 @@ pub fn tooltip_surface(pal: AppPalette) -> container::Style {
     }
 }
 
-/// Secondary tonal button (`#23232a`, `1px` hairline, `radius: 8`).
+/// Secondary tonal button (`#23232a`, `1px` hairline, `radius: 8`) with crisp press feedback.
 pub fn secondary_button(pal: AppPalette, radius: f32) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_theme, status| {
-        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        let hovered = status == button::Status::Hovered;
+        let pressed = status == button::Status::Pressed;
         let disabled = status == button::Status::Disabled;
         button::Style {
-            background: Some(Background::Color(if hovered {
+            background: Some(Background::Color(if pressed {
+                pal.control_bg
+            } else if hovered {
                 pal.secondary_hover
             } else {
                 pal.surface_hover
@@ -354,7 +661,9 @@ pub fn secondary_button(pal: AppPalette, radius: f32) -> impl Fn(&Theme, button:
                 pal.text_primary
             },
             border: Border {
-                color: if hovered {
+                color: if pressed {
+                    pal.accent_gradient.soft_wash(0.45)
+                } else if hovered {
                     pal.border_strong
                 } else {
                     pal.modal_border
@@ -379,38 +688,6 @@ pub fn segment_track_style(pal: AppPalette) -> container::Style {
         },
         snap: true,
         ..Default::default()
-    }
-}
-
-/// Modern `36x20px` toggle switch (near-black OFF on AMOLED, `#e62a42` ON, crisp white thumb).
-pub fn switch_style(pal: AppPalette) -> impl Fn(&Theme, toggler::Status) -> toggler::Style {
-    move |_theme, status| {
-        let (is_on, hovered) = match status {
-            toggler::Status::Active { is_toggled } => (is_toggled, false),
-            toggler::Status::Hovered { is_toggled } => (is_toggled, true),
-            toggler::Status::Disabled { is_toggled } => (is_toggled, false),
-        };
-        let off_bg = if hovered {
-            pal.switch_off_hover
-        } else {
-            pal.switch_off
-        };
-        let on_bg = if hovered {
-            Color::from_rgb(0xf2 as f32 / 255.0, 0x36 as f32 / 255.0, 0x4e as f32 / 255.0)
-        } else {
-            Color::from_rgb(0xe6 as f32 / 255.0, 0x2a as f32 / 255.0, 0x42 as f32 / 255.0)
-        };
-        toggler::Style {
-            background: Background::Color(if is_on { on_bg } else { off_bg }),
-            background_border_width: 1.0,
-            background_border_color: if is_on { Color::TRANSPARENT } else { pal.modal_border },
-            foreground: Background::Color(Color::WHITE),
-            foreground_border_width: 0.0,
-            foreground_border_color: Color::TRANSPARENT,
-            text_color: Some(pal.text_primary),
-            border_radius: Some(999.0.into()),
-            padding_ratio: 0.12,
-        }
     }
 }
 
@@ -476,40 +753,62 @@ pub fn pill_surface(pal: AppPalette, border_color: Color, bg: Color) -> containe
     }
 }
 
-/// Primary monochrome white circular Play/Pause button for the player dock.
-pub fn white_play_button(radius: f32) -> impl Fn(&Theme, button::Status) -> button::Style {
-    move |_theme, status| {
-        let bg = match status {
-            button::Status::Hovered | button::Status::Pressed => Color::WHITE,
-            button::Status::Disabled => Color::from_rgba(1.0, 1.0, 1.0, 0.45),
-            button::Status::Active => Color::from_rgb(0xf2 as f32 / 255.0, 0xf2 as f32 / 255.0, 0xf5 as f32 / 255.0),
-        };
-        button::Style {
-            background: Some(Background::Color(bg)),
-            text_color: Color::from_rgb(0x11 as f32 / 255.0, 0x11 as f32 / 255.0, 0x13 as f32 / 255.0),
-            border: Border {
-                radius: radius.into(),
-                ..Default::default()
-            },
+/// Fully transparent hit-target button for MSAA canvas-rendered circular transport discs.
+pub fn transparent_circle_button() -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_theme, _status| button::Style {
+        background: None,
+        text_color: Color::WHITE,
+        border: Border {
+            radius: 999.0.into(),
             ..Default::default()
-        }
+        },
+        ..Default::default()
     }
 }
 
-/// Button style for primary coral-red actions (used sparingly).
-pub fn coral_button(radius: f32) -> impl Fn(&Theme, button::Status) -> button::Style {
+/// Primary button styled with the active 2-color accent gradient, contrast-safe ink, and press feedback.
+pub fn accent_button(
+    pal: AppPalette,
+    radius: f32,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_theme, status| {
         let bg = match status {
-            button::Status::Hovered | button::Status::Pressed => ACCENT_CORAL_HOVER,
-            button::Status::Disabled => Color::from_rgba(250.0 / 255.0, 36.0 / 255.0, 60.0 / 255.0, 0.42),
-            button::Status::Active => ACCENT_CORAL,
+            button::Status::Hovered => {
+                Background::Gradient(pal.accent_gradient.linear_diagonal_hover())
+            }
+            button::Status::Pressed => Background::Gradient(
+                pal.accent_gradient
+                    .lerp(
+                        AccentGradient::new(
+                            lerp_color(pal.accent_gradient.start, Color::BLACK, 0.14),
+                            lerp_color(pal.accent_gradient.end, Color::BLACK, 0.14),
+                        ),
+                        1.0,
+                    )
+                    .linear_diagonal(),
+            ),
+            button::Status::Disabled => {
+                Background::Gradient(pal.accent_gradient.linear_diagonal_disabled())
+            }
+            button::Status::Active => {
+                Background::Gradient(pal.accent_gradient.linear_diagonal())
+            }
         };
         button::Style {
-            background: Some(Background::Color(bg)),
-            text_color: Color::WHITE,
+            background: Some(bg),
+            text_color: pal.on_accent,
             border: Border {
+                color: if status == button::Status::Pressed {
+                    Color::from_rgba(1.0, 1.0, 1.0, 0.22)
+                } else {
+                    Color::TRANSPARENT
+                },
+                width: if status == button::Status::Pressed {
+                    1.0
+                } else {
+                    0.0
+                },
                 radius: radius.into(),
-                ..Default::default()
             },
             ..Default::default()
         }
@@ -745,7 +1044,11 @@ pub fn volume_slider_style(pal: AppPalette) -> impl Fn(&Theme, slider::Status) -
         slider::Style {
             rail: slider::Rail {
                 backgrounds: (
-                    Background::Color(if active { pal.accent } else { pal.text_primary }),
+                    if active {
+                        Background::Gradient(pal.accent_gradient.linear_horizontal())
+                    } else {
+                        Background::Color(pal.text_primary)
+                    },
                     Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.14)),
                 ),
                 width: 4.0,
@@ -841,5 +1144,57 @@ pub fn modal_scrollable(pal: AppPalette) -> impl Fn(&Theme, scrollable::Status) 
                 icon: pal.text_secondary,
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accent_gradient_lerp_and_sample_stay_bounded_and_accurate() {
+        let a = AccentGradient::CORAL_RED;
+        let b = AccentGradient::ELECTRIC_IRIS;
+        let mid = a.lerp(b, 0.5);
+        assert!((mid.start.r - 0.5 * (a.start.r + b.start.r)).abs() < 1e-4);
+        assert!((mid.end.b - 0.5 * (a.end.b + b.end.b)).abs() < 1e-4);
+        assert_eq!(a.lerp(b, 0.0), a);
+        assert_eq!(a.lerp(b, 1.0), b);
+
+        let s0 = a.sample(0.0);
+        let s1 = a.sample(1.0);
+        assert!((s0.r - a.start.r).abs() < 1e-4);
+        assert!((s1.b - a.end.b).abs() < 1e-4);
+    }
+
+    #[test]
+    fn media_kit_presets_and_contrast_helpers_remain_legible() {
+        assert_eq!(
+            AccentGradient::SOUNDCLOUD_FLAME.to_rgb_u8(),
+            ([0xFF, 0x55, 0x00], [0xEC, 0x2E, 0x10])
+        );
+        assert_eq!(
+            AccentGradient::ACID_LIME.to_rgb_u8(),
+            ([0xDC, 0xF4, 0x00], [0xFF, 0xB2, 0x00])
+        );
+        assert_eq!(
+            AccentGradient::NEON_BLOOM.to_rgb_u8(),
+            ([0xFF, 0xA4, 0xF3], [0xB3, 0xA2, 0xF2])
+        );
+        assert_eq!(
+            AccentGradient::ELECTRIC_IRIS.to_rgb_u8(),
+            ([0xB3, 0xA2, 0xF2], [0x4E, 0x83, 0xDB])
+        );
+
+        // Bright Acid Lime and Neon Bloom gradients must select dark ink for readability.
+        assert_eq!(AccentGradient::ACID_LIME.on_gradient_text(), SC_MEDIA_KIT_BLACK);
+        assert_eq!(AccentGradient::NEON_BLOOM.on_gradient_text(), SC_MEDIA_KIT_BLACK);
+        // Deep Coral Red and SoundCloud Flame select crisp white ink.
+        assert_eq!(AccentGradient::CORAL_RED.on_gradient_text(), Color::WHITE);
+        assert_eq!(AccentGradient::SOUNDCLOUD_FLAME.on_gradient_text(), Color::WHITE);
+
+        // Even a very dark custom gradient lifts text_accent() to stay readable on AMOLED/Dark Gray.
+        let dark = AccentGradient::new(rgb_u8(0x18, 0x10, 0x40), rgb_u8(0x10, 0x18, 0x35));
+        assert!(relative_luminance(dark.text_accent()) >= 0.16);
     }
 }

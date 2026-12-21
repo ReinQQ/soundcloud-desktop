@@ -13,7 +13,7 @@ use crate::views::common::{
 };
 use iced::widget::image::Handle as ImageHandle;
 use iced::widget::{button, column, container, row, space, text};
-use iced::{Alignment, Color, Element, Length};
+use iced::{Alignment, Element, Length};
 use sc_core::StreamUnavailableReason;
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
@@ -224,7 +224,7 @@ pub fn view_feed<'a>(
                     button(text("Retry").size(12).font(FONT_UI_MEDIUM))
                         .padding([6, 14])
                         .on_press(Message::RefreshFeed)
-                        .style(theme::coral_button(999.0)),
+                        .style(theme::accent_button(pal, 999.0)),
                 ]
                 .spacing(12)
                 .align_y(Alignment::Center),
@@ -421,7 +421,7 @@ pub fn view_playlist_detail<'a>(
             row![
                 button(
                     row![
-                        icons::play(14.0, Color::WHITE),
+                        icons::play(14.0, pal.on_accent),
                         text("Play All").size(13).font(FONT_UI_MEDIUM),
                     ]
                     .spacing(6)
@@ -432,7 +432,7 @@ pub fn view_playlist_detail<'a>(
                     tracks: tracks.to_vec(),
                     start_index: 0,
                 })
-                .style(theme::coral_button(999.0)),
+                .style(theme::accent_button(pal, 999.0)),
                 button(
                     row![
                         icons::shuffle(14.0, pal.text_primary),

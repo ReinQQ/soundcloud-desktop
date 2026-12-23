@@ -2,7 +2,7 @@
 //! list, remove, clear upcoming, Save Queue as Playlist) and `History` (recently played tracks).
 
 use crate::app::{Message, QueueTab};
-use crate::artwork::ArtworkStore;
+use crate::artwork::ArtworkView;
 use crate::icons;
 use crate::models::{format_duration, truncate_ellipsis, UiTrack};
 use crate::theme::{self, AppPalette, FONT_MONO, FONT_UI_MEDIUM, FONT_UI_SEMIBOLD};
@@ -32,7 +32,7 @@ pub fn view<'a>(
     current_index: Option<usize>,
     play_history: &'a [UiTrack],
     saving_queue_playlist: bool,
-    artwork: &'a ArtworkStore,
+    artwork: ArtworkView<'a>,
     pal: AppPalette,
 ) -> Element<'a, Message> {
     let tab_btn = |label: &'static str, tab: QueueTab| {
@@ -251,7 +251,7 @@ fn queue_row<'a>(
     is_current: bool,
     can_move_up: bool,
     can_move_down: bool,
-    artwork: &'a ArtworkStore,
+    artwork: ArtworkView<'a>,
     pal: AppPalette,
 ) -> Element<'a, Message> {
     let main = button(
@@ -359,7 +359,7 @@ fn queue_row<'a>(
 fn history_row<'a>(
     track: &'a UiTrack,
     index: usize,
-    artwork: &'a ArtworkStore,
+    artwork: ArtworkView<'a>,
     pal: AppPalette,
 ) -> Element<'a, Message> {
     let main = button(

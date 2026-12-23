@@ -2,7 +2,7 @@
 //! Follow/Edit Profile actions, and `Tracks / Playlists / Likes` tabs.
 
 use crate::app::{Message, ProfileTab};
-use crate::artwork::ArtworkStore;
+use crate::artwork::ArtworkView;
 use crate::canvas_widgets::ambient_glow_layer;
 use crate::icons;
 use crate::models::{format_count, UiUserProfileDetail};
@@ -12,7 +12,7 @@ use crate::views::common::{
     artwork_box, playlist_card, responsive_card_grid, sliding_tab_bar, stage_scrollable, track_row,
     GRID_GAP, PLAYLIST_CARD_WIDTH,
 };
-use iced::widget::image::{FilterMethod, Handle as ImageHandle, Image};
+use iced::widget::image::{FilterMethod, Handle as ImageHandle};
 use iced::widget::{button, column, container, row, space, stack, text};
 use iced::{Alignment, Border, Color, ContentFit, Element, Length};
 use sc_core::StreamUnavailableReason;
@@ -28,8 +28,8 @@ pub fn view<'a>(
     loading: bool,
     error: Option<&'a str>,
     follow_busy: bool,
-    artwork: &'a ArtworkStore,
-    glow: &ImageHandle,
+    artwork: ArtworkView<'a>,
+    glow: (&ImageHandle, Option<&ImageHandle>),
     liked_ids: &HashSet<u64>,
     unavailable: &HashMap<u64, StreamUnavailableReason>,
     active_track_id: Option<u64>,
@@ -80,9 +80,9 @@ pub fn view<'a>(
         let banner_bg: Element<'a, Message> = match p
             .banner_url
             .as_deref()
-            .and_then(|u| artwork.peek(u))
+            .and_then(|u| artwork.image(u, pal.text_primary.a))
         {
-            Some(handle) => Image::new(handle)
+            Some(handle) => handle
                 .width(Length::Fill)
                 .height(Length::Fixed(164.0))
                 .content_fit(ContentFit::Cover)
@@ -291,7 +291,7 @@ pub fn view<'a>(
                     let cards: Vec<Element<'a, Message>> = p
                         .playlists
                         .iter()
-                        .map(|pl| playlist_card(pl, artwork, pal))
+                        .map(|pl| playlist_card(pl, artwork, motion, pal))
                         .collect();
                     body = body.push(responsive_card_grid(
                         cards,
@@ -330,7 +330,11 @@ pub fn view<'a>(
     stage_scrollable(
         iced::widget::Stack::new()
             .push(body)
-            .push_under(ambient_glow_layer(glow))
+            .push_under(ambient_glow_layer(
+                glow,
+                motion.hero_glow.value(),
+                pal.text_primary.a,
+            ))
             .width(Length::Fill),
         pal,
     )

@@ -1,7 +1,7 @@
 //! Home/Discover view featuring clean chevron-scrolled shelves and skeleton placeholders.
 
 use crate::app::Message;
-use crate::artwork::ArtworkStore;
+use crate::artwork::ArtworkView;
 use crate::icons;
 use crate::models::{DiscoverShelf, ShelfItem, UiTrack};
 use crate::motion::MotionState;
@@ -23,7 +23,7 @@ pub fn view<'a>(
     shelves: &'a [DiscoverShelf],
     loading: bool,
     error: Option<&'a str>,
-    artwork: &'a ArtworkStore,
+    artwork: ArtworkView<'a>,
     active_track_id: Option<u64>,
     is_playing: bool,
     motion: &MotionState,
@@ -110,7 +110,7 @@ pub fn view<'a>(
                 artwork,
                 active_track_id,
                 is_playing,
-                motion.card_hover_alpha(&card_key),
+                motion,
                 card_key,
                 pal,
             ));

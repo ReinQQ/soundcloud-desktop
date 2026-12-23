@@ -1,7 +1,7 @@
 //! Search view with `Tracks`, `Playlists`, and `Artists` tabs.
 
 use crate::app::{Message, SearchTab};
-use crate::artwork::ArtworkStore;
+use crate::artwork::ArtworkView;
 use crate::models::{truncate_ellipsis, SearchResults};
 use crate::motion::MotionState;
 use crate::theme::{self, AppPalette, FONT_MONO, FONT_UI_BOLD, FONT_UI_MEDIUM, FONT_UI_SEMIBOLD};
@@ -23,7 +23,7 @@ pub fn view<'a>(
     results: &'a SearchResults,
     loading: bool,
     error: Option<&'a str>,
-    artwork: &'a ArtworkStore,
+    artwork: ArtworkView<'a>,
     liked_ids: &HashSet<u64>,
     unavailable: &HashMap<u64, StreamUnavailableReason>,
     active_track_id: Option<u64>,
@@ -145,7 +145,7 @@ pub fn view<'a>(
                     let cards: Vec<Element<'a, Message>> = results
                         .playlists
                         .iter()
-                        .map(|pl| playlist_card(pl, artwork, pal))
+                        .map(|pl| playlist_card(pl, artwork, motion, pal))
                         .collect();
                     body = body.push(responsive_card_grid(
                         cards,
@@ -167,7 +167,9 @@ pub fn view<'a>(
                         .artists
                         .iter()
                         .map(|artist| {
-                            button(
+                            let key = format!("artist:{}", artist.id);
+                            let alpha = motion.card_hover_alpha(&key);
+                            iced::widget::mouse_area(button(
                                 column![
                                     artwork_box(
                                         artwork,
@@ -196,19 +198,18 @@ pub fn view<'a>(
                             .padding(12)
                             .clip(true)
                             .on_press(Message::OpenProfile(artist.id))
-                            .style(move |_, status| {
-                                let hovered = matches!(
-                                    status,
-                                    button::Status::Hovered | button::Status::Pressed
-                                );
-                                let s = theme::card_style(pal, hovered);
+                            .style(move |_, _| {
+                                let mut style = theme::card_style(pal, false);
+                                style.background = Some(crate::motion::lerp_color(pal.surface, pal.surface_hover, alpha).into());
                                 button::Style {
-                                    background: s.background,
-                                    border: s.border,
+                                    background: style.background,
+                                    border: style.border,
                                     text_color: pal.text_primary,
                                     ..Default::default()
                                 }
-                            })
+                            }))
+                            .on_enter(Message::CardHovered(Some(key.clone())))
+                            .on_exit(Message::CardLeft(key))
                             .into()
                         })
                         .collect();

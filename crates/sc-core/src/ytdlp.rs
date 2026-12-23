@@ -6,6 +6,7 @@
 //! or logs.
 
 use crate::error::{ScError, StreamUnavailableReason};
+use crate::github::{direct_first, request_error};
 use crate::settings::{default_local_data_dir, redact_credentials_in_text};
 use crate::soundcloud::{configure_http_proxy, CHROME_USER_AGENT};
 use futures::StreamExt;
@@ -40,7 +41,7 @@ const YTDLP_DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Per-chunk read timeout for `yt-dlp.exe` downloads so stalled proxies fail fast.
 const YTDLP_DOWNLOAD_READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// Overall hard deadline for `download_or_update_ytdlp` (`SHA2-256SUMS` + binary + verify + install).
-pub const YTDLP_DOWNLOAD_DEADLINE: Duration = Duration::from_secs(90);
+pub const YTDLP_DOWNLOAD_DEADLINE: Duration = Duration::from_secs(300);
 /// Official GitHub releases base URL for `yt-dlp`.
 pub const YTDLP_RELEASE_BASE_URL: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest/download";
 /// Maximum directory entries inspected during the WinGet packages shallow scan.
@@ -517,11 +518,12 @@ fn candidate_binary_sources_from_env(
     let mut out = Vec::new();
     let bin_name = if is_windows { "yt-dlp.exe" } else { "yt-dlp" };
 
-    if let Some(dir) = exe_dir {
-        out.push((dir.join(bin_name), YtdlpSource::Bundled));
-    }
+    // An explicit in-app update must supersede the copy bundled in a portable ZIP.
     if let Some(data_dir) = local_data_dir {
         out.push((data_dir.join("bin").join(bin_name), YtdlpSource::AppData));
+    }
+    if let Some(dir) = exe_dir {
+        out.push((dir.join(bin_name), YtdlpSource::Bundled));
     }
     if let Some(pv) = path_var {
         for dir in std::env::split_paths(pv) {
@@ -621,7 +623,7 @@ fn run_version_check(path: &Path) -> Option<String> {
     }
 }
 
-/// Synchronously probes for a local `yt-dlp` binary across bundled, AppData, `PATH`, WinGet,
+/// Synchronously probes for a local `yt-dlp` binary across AppData, bundled, `PATH`, WinGet,
 /// Scoop, and Chocolatey locations.
 #[must_use]
 pub fn probe_ytdlp() -> YtdlpStatus {
@@ -723,17 +725,16 @@ async fn download_bytes_bounded(
             "blocked disallowed {label} url"
         )));
     }
-    let resp = client.get(url).send().await.map_err(|e| {
-        ScError::Network(format!(
-            "{label} request failed: {}",
-            redact_credentials_in_text(&e.to_string())
-        ))
-    })?;
+    let resp = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| request_error(label, e))?;
     if !resp.status().is_success() {
-        return Err(ScError::Network(format!(
-            "{label} returned http {}",
-            resp.status().as_u16()
-        )));
+        return Err(ScError::Http {
+            status: resp.status().as_u16(),
+            message: format!("{label} download failed"),
+        });
     }
     if let Some(len) = resp.content_length()
         && len > max_bytes as u64
@@ -745,12 +746,7 @@ async fn download_bytes_bounded(
     let mut out = Vec::new();
     let mut stream = resp.bytes_stream();
     while let Some(chunk_res) = stream.next().await {
-        let chunk = chunk_res.map_err(|e| {
-            ScError::Network(format!(
-                "{label} stream error: {}",
-                redact_credentials_in_text(&e.to_string())
-            ))
-        })?;
+        let chunk = chunk_res.map_err(|e| request_error(label, e))?;
         let next_len = out
             .len()
             .checked_add(chunk.len())
@@ -765,8 +761,52 @@ async fn download_bytes_bounded(
     Ok(out)
 }
 
+async fn fetch_verified_binary(use_proxy: bool, proxy_url: &str) -> Result<Vec<u8>, ScError> {
+    let policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= MAX_YTDLP_DOWNLOAD_REDIRECTS {
+            return attempt.error("too many redirects");
+        }
+        if !is_allowed_ytdlp_download_url(attempt.url().as_str()) {
+            return attempt.error("redirect to disallowed host blocked");
+        }
+        attempt.follow()
+    });
+    let builder = reqwest::Client::builder()
+        .user_agent(CHROME_USER_AGENT)
+        .https_only(true)
+        .redirect(policy)
+        .connect_timeout(YTDLP_DOWNLOAD_CONNECT_TIMEOUT)
+        .read_timeout(YTDLP_DOWNLOAD_READ_TIMEOUT)
+        .timeout(YTDLP_DOWNLOAD_DEADLINE);
+    let builder = if use_proxy {
+        configure_http_proxy(builder, true, proxy_url)
+            .map_err(|_| ScError::InvalidInput("check the active proxy settings".to_string()))?
+    } else {
+        builder.no_proxy()
+    };
+    let client = builder.build().map_err(|e| request_error("yt-dlp", e))?;
+
+    let sums_url = format!("{YTDLP_RELEASE_BASE_URL}/SHA2-256SUMS");
+    let exe_url = format!("{YTDLP_RELEASE_BASE_URL}/yt-dlp.exe");
+
+    let sums_bytes =
+        download_bytes_bounded(&client, &sums_url, MAX_YTDLP_SUMS_BYTES, "SHA2-256SUMS").await?;
+    let sums_text = String::from_utf8(sums_bytes)
+        .map_err(|_| ScError::Parse("SHA2-256SUMS is not valid UTF-8".to_string()))?;
+    let expected_hash = parse_sha256sums_for_file(&sums_text, "yt-dlp.exe")
+        .ok_or_else(|| ScError::Parse("yt-dlp.exe entry missing from SHA2-256SUMS".to_string()))?;
+
+    let exe_bytes = download_bytes_bounded(&client, &exe_url, MAX_YTDLP_EXE_BYTES, "yt-dlp.exe").await?;
+    if !verify_sha256_hex(&exe_bytes, &expected_hash) {
+        return Err(ScError::Io(
+            "yt-dlp.exe SHA-256 verification failed; aborting install".to_string(),
+        ));
+    }
+    Ok(exe_bytes)
+}
+
 /// Downloads or updates official `yt-dlp.exe` from GitHub Releases into
-/// `%LOCALAPPDATA%\io.github.reinqq.soundcloud\bin\yt-dlp.exe` using the active proxy configuration,
+/// `%LOCALAPPDATA%\io.github.reinqq.soundcloud\bin\yt-dlp.exe` directly with optional proxy fallback,
 /// enforcing HTTPS host allowlisting, bounded sizes, SHA-256 verification before write, and atomic
 /// temp-file rename.
 ///
@@ -787,55 +827,15 @@ pub async fn download_or_update_ytdlp(
         return Err(ScError::Io("LOCALAPPDATA directory unavailable".to_string()));
     };
 
-    let policy = reqwest::redirect::Policy::custom(|attempt| {
-        if attempt.previous().len() >= MAX_YTDLP_DOWNLOAD_REDIRECTS {
-            return attempt.error("too many redirects");
-        }
-        if !is_allowed_ytdlp_download_url(attempt.url().as_str()) {
-            return attempt.error("redirect to disallowed host blocked");
-        }
-        attempt.follow()
-    });
-    let builder = reqwest::Client::builder()
-        .user_agent(CHROME_USER_AGENT)
-        .https_only(true)
-        .redirect(policy)
-        .connect_timeout(YTDLP_DOWNLOAD_CONNECT_TIMEOUT)
-        .read_timeout(YTDLP_DOWNLOAD_READ_TIMEOUT)
-        .timeout(YTDLP_DOWNLOAD_DEADLINE);
-    let client = configure_http_proxy(builder, proxy_enabled, proxy_url)?
-        .build()
-        .map_err(|e| {
-            ScError::Network(format!(
-                "failed to build yt-dlp download client: {}",
-                redact_credentials_in_text(&e.to_string())
-            ))
-        })?;
-
     let bin_dir = local_data_dir.join("bin");
     let tmp_path = bin_dir.join("yt-dlp.exe.tmp");
     let final_path = bin_dir.join("yt-dlp.exe");
 
     let workflow = async {
-        let sums_url = format!("{YTDLP_RELEASE_BASE_URL}/SHA2-256SUMS");
-        let exe_url = format!("{YTDLP_RELEASE_BASE_URL}/yt-dlp.exe");
-
-        let sums_bytes =
-            download_bytes_bounded(&client, &sums_url, MAX_YTDLP_SUMS_BYTES, "SHA2-256SUMS")
-                .await?;
-        let sums_text = String::from_utf8(sums_bytes)
-            .map_err(|_| ScError::Parse("SHA2-256SUMS is not valid UTF-8".to_string()))?;
-        let expected_hash = parse_sha256sums_for_file(&sums_text, "yt-dlp.exe").ok_or_else(
-            || ScError::Parse("yt-dlp.exe entry missing from SHA2-256SUMS".to_string()),
-        )?;
-
-        let exe_bytes =
-            download_bytes_bounded(&client, &exe_url, MAX_YTDLP_EXE_BYTES, "yt-dlp.exe").await?;
-        if !verify_sha256_hex(&exe_bytes, &expected_hash) {
-            return Err(ScError::Io(
-                "yt-dlp.exe SHA-256 verification failed; aborting install".to_string(),
-            ));
-        }
+        let exe_bytes = direct_first("yt-dlp", proxy_enabled, |use_proxy| {
+            fetch_verified_binary(use_proxy, proxy_url)
+        })
+        .await?;
 
         tokio::fs::create_dir_all(&bin_dir)
             .await
@@ -881,15 +881,17 @@ pub async fn download_or_update_ytdlp(
             )));
         }
 
-        let status = tokio::task::spawn_blocking(probe_ytdlp)
+        let installed = final_path.clone();
+        let version = tokio::task::spawn_blocking(move || run_version_check(&installed))
             .await
-            .map_err(|e| ScError::Io(format!("yt-dlp re-probe failed: {e}")))?;
-        if !status.available {
-            return Err(ScError::Io(
-                "downloaded yt-dlp.exe failed version check".to_string(),
-            ));
-        }
-        Ok(status)
+            .map_err(|_| ScError::Io("yt-dlp re-probe failed".into()))?
+            .ok_or_else(|| ScError::Io("downloaded yt-dlp.exe failed version check".into()))?;
+        Ok(YtdlpStatus {
+            available: true,
+            path: Some(final_path),
+            version: Some(version),
+            source: Some(YtdlpSource::AppData),
+        })
     };
 
     match tokio::time::timeout(YTDLP_DOWNLOAD_DEADLINE, workflow).await {
@@ -1464,11 +1466,11 @@ mod tests {
         );
         assert_eq!(
             sources[0],
-            (PathBuf::from(r"C:\app\yt-dlp.exe"), YtdlpSource::Bundled)
+            (PathBuf::from(r"C:\local\sc\bin\yt-dlp.exe"), YtdlpSource::AppData)
         );
         assert_eq!(
             sources[1],
-            (PathBuf::from(r"C:\local\sc\bin\yt-dlp.exe"), YtdlpSource::AppData)
+            (PathBuf::from(r"C:\app\yt-dlp.exe"), YtdlpSource::Bundled)
         );
         assert_eq!(
             sources[2],
@@ -1480,6 +1482,44 @@ mod tests {
             && p.ends_with(r"scoop\shims\yt-dlp.exe")));
         assert!(sources.iter().any(|(p, s)| *s == YtdlpSource::Chocolatey
             && p.ends_with(r"chocolatey\bin\yt-dlp.exe")));
+    }
+
+    #[tokio::test]
+    async fn download_prefers_direct_and_propagates_only_applicable_failures() {
+        for (enabled, fail_direct, expected) in [
+            (true, false, vec![false]),
+            (false, true, vec![false]),
+            (true, true, vec![false, true]),
+        ] {
+            let mut attempts = Vec::new();
+            let result = direct_first("yt-dlp", enabled, |proxy| {
+                attempts.push(proxy);
+                async move {
+                    if fail_direct && !proxy {
+                        Err(ScError::Network("timed out".into()))
+                    } else {
+                        Ok(proxy)
+                    }
+                }
+            })
+            .await;
+            assert_eq!(attempts, expected);
+            assert_eq!(result.ok(), (!fail_direct || enabled).then_some(fail_direct));
+        }
+        let failed = direct_first("yt-dlp", true, |proxy| async move {
+            Err::<(), _>(ScError::Http {
+                status: if proxy { 407 } else { 503 },
+                message: "download failed".into(),
+            })
+        })
+        .await;
+        assert!(matches!(failed, Err(ScError::Http { status: 407, .. })));
+        let unsafe_binary = direct_first("yt-dlp", true, |proxy| async move {
+            assert!(!proxy);
+            Err::<(), _>(ScError::Io("checksum mismatch".into()))
+        })
+        .await;
+        assert!(matches!(unsafe_binary, Err(ScError::Io(_))));
     }
 
     #[test]

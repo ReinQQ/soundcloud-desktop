@@ -12,7 +12,8 @@ use crate::models::{
     SearchResults, UiComment, UiPlaylist, UiTrack, UiTrackDetail, UiUserProfileDetail, UserProfile,
     MAX_PROFILE_IMAGE_BYTES,
 };
-use crate::motion::{MotionState, TAB_SLIDE_DURATION};
+use sc_core::{AnimationFps, RenderBackend};
+use crate::motion::{MotionState, Easing, ACCENT_TRANSITION_DURATION, TOGGLE_SLIDE_DURATION};
 use crate::native::{self, NativeEvent, NativeIntegration, SmtcState, SmtcUpdate};
 use crate::theme::{self, AccentGradient, AppPalette, FONT_UI};
 use crate::views::{
@@ -20,7 +21,7 @@ use crate::views::{
     titlebar, track_detail,
 };
 use iced::futures::channel::mpsc::Sender;
-use iced::futures::SinkExt;
+use iced::futures::{SinkExt, StreamExt, stream};
 use iced::keyboard::{self, key, Key};
 use iced::mouse;
 use iced::widget::image::{FilterMethod, Handle as ImageHandle, Image};
@@ -272,6 +273,21 @@ pub enum Message {
     NavigateForward,
     /// Tracks hovered discover card key.
     CardHovered(Option<String>),
+    /// Cursor left this specific card.
+    CardLeft(String),
+    /// Manual input takes precedence over chevron scrolling.
+    CancelShelfScroll,
+    /// Hover changed for a stable settings switch index.
+    SwitchHover(usize, bool),
+    /// Open or close the audio output picker.
+    DeviceMenu(bool),
+    /// Waveform click (glide) or completed drag (immediate).
+    Scrub {
+        position: Duration,
+        detail: bool,
+        dragged: bool,
+        hovered: bool,
+    },
     /// Toggles the right-hand Queue Drawer.
     ToggleQueueDrawer,
     /// Toggles the main-screen Equalizer popover anchored above the dock's EQ button (`E`).
@@ -333,6 +349,8 @@ pub enum Message {
     RefreshLibrary,
     /// Library response arrived.
     LibraryLoaded {
+        /// Discard older refreshes after a playlist edit.
+        seq: u64,
         /// Auth epoch guarding against stale cross-account responses.
         auth_epoch: u64,
         /// Parsed likes and playlists or error message.
@@ -560,15 +578,33 @@ pub enum Message {
     SubmitNewPlaylist(u64),
     /// Playlist creation finished.
     PlaylistCreated(Result<String, String>),
-    /// Adds `track_id` to `playlist_id`.
-    ConfirmAddToPlaylist {
+    /// Membership fetched for an owned playlist with a partial library response.
+    PlaylistMembershipLoaded {
+        /// Generation of the modal's membership requests.
+        seq: u64,
+        /// Owned playlist ID.
+        playlist_id: i64,
+        /// All IDs in order, or a safe error message.
+        result: Result<Vec<u64>, String>,
+    },
+    /// Toggle membership in the open picker.
+    TogglePlaylistTrack {
         /// Numeric target playlist ID.
         playlist_id: i64,
-        /// Track ID to append.
+        /// Target track.
         track_id: u64,
     },
-    /// Add-to-playlist response finished.
-    AddedToPlaylist(Result<String, String>),
+    /// Remove one occurrence from the current playlist.
+    RemovePlaylistRow {
+        /// Numeric target playlist ID.
+        playlist_id: i64,
+        /// Selected track.
+        track_id: u64,
+        /// Position in the displayed playlist.
+        index: usize,
+    },
+    /// Completion of the sole in-flight playlist edit.
+    PlaylistEdited(Result<(), String>),
 
     // Auth
     /// Updates the pasted `oauth_token` input field.
@@ -625,6 +661,12 @@ pub enum Message {
     DraftAmbientGlowChanged(f32),
     /// Updates draft falling snow overlay mode (`Off` / `Light` / `Heavy`).
     DraftSnowModeChanged(SnowMode),
+    /// Preview a new refresh cap.
+    DraftRate(AnimationFps),
+    /// Select the graphics API for the next launch.
+    DraftBackend(RenderBackend),
+    /// Save the complete draft and restart after successful persistence.
+    SaveAndRestart,
     /// Updates draft live PCM audio visualizer mode (`Off` / `PlayerGlow` / `MinimalBars`).
     DraftVisualizerModeChanged(VisualizerMode),
     /// Toggles the 5-band equalizer from the main-screen EQ popover and persists immediately.
@@ -679,7 +721,12 @@ pub enum Message {
     /// Updates draft opt-in `yt-dlp` fallback toggle for `WidevineDrm` tracks.
     DraftYtdlpFallbackChanged(bool),
     /// Background `yt-dlp` availability probe completed.
-    YtdlpProbed(YtdlpStatus),
+    YtdlpProbed {
+        /// Generation before the most recent installation.
+        seq: u64,
+        /// Discovered binary, if any.
+        status: YtdlpStatus,
+    },
     /// Starts SHA-256-verified in-app download or update of official `yt-dlp.exe`.
     DownloadYtdlp,
     /// In-app `yt-dlp` download/update finished.
@@ -725,8 +772,6 @@ pub enum Message {
         /// Whether the cursor entered (`true`) or left (`false`) the scrubber bounds.
         hovered: bool,
     },
-    /// Periodic low-frequency tick keeping Discord status pill fresh while visible.
-    StatusTick,
     /// Triggers a manual GitHub Releases update check.
     CheckForUpdates,
     /// GitHub Releases update check completed.
@@ -792,8 +837,17 @@ fn audio_event_stream(
 fn native_event_stream(_key: &NativeSubKey) -> impl iced::futures::Stream<Item = NativeEvent> + use<> {
     iced::stream::channel(64, move |mut output: Sender<NativeEvent>| async move {
         let mut rx = native::subscribe_native_events();
+        #[cfg(windows)]
+        let mut listener = std::pin::pin!(native::listen_for_activation());
         loop {
-            match rx.recv().await {
+            #[cfg(windows)]
+            let received = tokio::select! {
+                () = &mut listener => break,
+                received = rx.recv() => received,
+            };
+            #[cfg(not(windows))]
+            let received = rx.recv().await;
+            match received {
                 Ok(event) => {
                     if output.send(event).await.is_err() {
                         break;
@@ -807,6 +861,15 @@ fn native_event_stream(_key: &NativeSubKey) -> impl iced::futures::Stream<Item =
             }
         }
     })
+}
+
+struct PendingPlaylistEdit {
+    auth_epoch: u64,
+    playlist_id: i64,
+    remove: bool,
+    // Row removal owns just the deleted row until completion. The modal
+    // projects its pending state without changing the source library.
+    removed_row: Option<(u64, usize, UiTrack)>,
 }
 
 /// Root `iced 0.14` application state.
@@ -867,6 +930,11 @@ pub struct ScApp {
     liked_ids: HashSet<u64>,
     playlists: Vec<UiPlaylist>,
     library_loading: bool,
+    library_seq: u64,
+    membership_seq: u64,
+    membership_task: Option<iced::task::Handle>,
+    membership_failed: HashSet<i64>,
+    pending_edit: Option<PendingPlaylistEdit>,
     library_error: Option<String>,
     playlist_seq: u64,
     active_playlist: Option<UiPlaylist>,
@@ -942,6 +1010,8 @@ pub struct ScApp {
     ambient_color: [f32; 3],
     cover_gradient: Option<([f32; 3], [f32; 3])>,
     glow_handle: ImageHandle,
+    previous_glow: Option<ImageHandle>,
+    previous_canvas_glow: Option<ImageHandle>,
     canvas_glow_handle: Option<ImageHandle>,
     custom_bg_path: Option<String>,
     bg_dim: f32,
@@ -950,6 +1020,13 @@ pub struct ScApp {
     bg_auto_accent: bool,
     ambient_glow_intensity: f32,
     snow_mode: SnowMode,
+    animation_fps: AnimationFps,
+    draft_fps: AnimationFps,
+    draft_backend: RenderBackend,
+    active_render_backend: RenderBackend,
+    backend_source: crate::BackendSource,
+    restart_pending: bool,
+    gate: crate::motion::FrameGate,
     visualizer_mode: VisualizerMode,
     eq_enabled: bool,
     eq_preset: EqPreset,
@@ -994,7 +1071,9 @@ pub struct ScApp {
     draft_minimize_to_tray: bool,
     draft_ytdlp_fallback: bool,
     ytdlp_status: YtdlpStatus,
+    ytdlp_probe_seq: u64,
     ytdlp_downloading: bool,
+    ytdlp_error: Option<String>,
     ytdlp_bot_check_seen: bool,
     draft_audio_device: Option<String>,
     draft_advanced_open: bool,
@@ -1007,7 +1086,6 @@ pub struct ScApp {
     settings_error: Option<String>,
     settings_saving: bool,
     settings_save_seq: u64,
-    discord_status: String,
     available_update: Option<UpdateInfo>,
     update_checking: bool,
     update_installing: bool,
@@ -1023,6 +1101,8 @@ impl Drop for ScApp {
 }
 
 struct BootContext {
+    active_render_backend: RenderBackend,
+    backend_source: crate::BackendSource,
     settings: Arc<RwLock<AppSettings>>,
     settings_path: Option<PathBuf>,
     sc_client: SoundCloudClient,
@@ -1033,6 +1113,8 @@ struct BootContext {
 impl ScApp {
     fn boot(ctx: BootContext) -> (Self, Task<Message>) {
         let BootContext {
+            active_render_backend,
+            backend_source,
             settings: settings_arc,
             settings_path,
             sc_client,
@@ -1071,7 +1153,6 @@ impl ScApp {
             .unwrap_or_else(|| std::env::temp_dir().join("soundcloud-desktop-cache"));
         let media_cache = Arc::new(MediaCache::new(MediaCacheConfig::with_root(cache_root)));
         let discord = DiscordRpcHandle::new(discord_enabled);
-        let discord_status = discord.status();
 
         let audio = match AudioEngine::start(sc_client.clone(), Arc::clone(&settings_arc)) {
             Ok(engine) => Some(engine),
@@ -1102,6 +1183,7 @@ impl ScApp {
         let mut motion = MotionState::new();
         let (init_s, init_e) = initial_gradient.to_rgb_pair();
         motion.snap_accent(init_s, init_e);
+        motion.dark_mix.snap(f32::from(theme_mode == ThemeMode::Amoled));
         motion
             .theme_seg_pos
             .snap(if theme_mode == ThemeMode::Amoled {
@@ -1133,6 +1215,13 @@ impl ScApp {
         initial_snow.set_mode(snow_mode, 1280.0, 780.0);
 
         let mut app = Self {
+            active_render_backend,
+            backend_source,
+            animation_fps: initial_settings.animation_fps,
+            draft_fps: initial_settings.animation_fps,
+            draft_backend: initial_settings.render_backend,
+            gate: Default::default(),
+            restart_pending: false,
             settings: settings_arc,
             settings_path,
             sc_client,
@@ -1181,6 +1270,11 @@ impl ScApp {
             liked_ids: HashSet::new(),
             playlists: Vec::new(),
             library_loading: false,
+            library_seq: 0,
+            membership_seq: 0,
+            membership_task: None,
+            membership_failed: HashSet::new(),
+            pending_edit: None,
             library_error: None,
             playlist_seq: 0,
             active_playlist: None,
@@ -1251,6 +1345,8 @@ impl ScApp {
             ambient_color: initial_ambient,
             cover_gradient: None,
             glow_handle: initial_glow,
+            previous_glow: None,
+            previous_canvas_glow: None,
             canvas_glow_handle: initial_canvas_glow,
             custom_bg_path: custom_bg_path.clone(),
             bg_dim,
@@ -1306,7 +1402,9 @@ impl ScApp {
                 version: None,
                 source: None,
             },
+            ytdlp_probe_seq: 0,
             ytdlp_downloading: false,
+            ytdlp_error: None,
             ytdlp_bot_check_seen: false,
             draft_audio_device,
             draft_advanced_open: false,
@@ -1319,7 +1417,6 @@ impl ScApp {
             settings_error: None,
             settings_saving: false,
             settings_save_seq: 0,
-            discord_status,
             available_update: None,
             update_checking: true,
             update_installing: false,
@@ -1339,19 +1436,7 @@ impl ScApp {
                 },
                 Message::UpdateChecked,
             ),
-            Task::perform(
-                async move {
-                    tokio::task::spawn_blocking(probe_ytdlp)
-                        .await
-                        .unwrap_or(YtdlpStatus {
-                            available: false,
-                            path: None,
-                            version: None,
-                            source: None,
-                        })
-                },
-                Message::YtdlpProbed,
-            ),
+            app.probe_ytdlp_task(),
             Task::perform(
                 async move {
                     let _ = tokio::task::spawn_blocking(|| {
@@ -1391,6 +1476,7 @@ impl ScApp {
             ));
         }
 
+        app.motion.apply_rate(app.animation_fps);
         (app, Task::batch(tasks))
     }
 
@@ -1408,6 +1494,14 @@ impl ScApp {
         }
     }
 
+    fn rate(&self) -> AnimationFps {
+        if self.modal == Some(ActiveModal::Settings) {
+            self.draft_fps
+        } else {
+            self.animation_fps
+        }
+    }
+
     fn subscription(&self) -> Subscription<Message> {
         let audio_sub = Subscription::run_with(
             AudioSubKey {
@@ -1421,8 +1515,8 @@ impl ScApp {
             AudioStreamItem::Lagged(skipped) => Message::AudioLagged(skipped),
         });
 
-        let native_sub = Subscription::run_with(NativeSubKey(1), native_event_stream)
-            .map(Message::NativeEvent);
+        let native_sub =
+            Subscription::run_with(NativeSubKey(1), native_event_stream).map(Message::NativeEvent);
 
         let open_sub = window::open_events().map(Message::WindowOpened);
         let resize_sub = window::resize_events().map(|(_id, size)| Message::WindowResized(size));
@@ -1433,17 +1527,15 @@ impl ScApp {
         });
 
         let events_sub = event::listen_with(|ev, status, _| match (&ev, status) {
-            (
-                Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }),
-                _,
-            ) if modifiers.command()
-                && matches!(
-                    key,
-                    Key::Character(c)
-                        if c.eq_ignore_ascii_case("k")
-                            || c.eq_ignore_ascii_case("m")
-                            || c.as_str() == ","
-                ) =>
+            (Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }), _)
+                if modifiers.command()
+                    && matches!(
+                        key,
+                        Key::Character(c)
+                            if c.eq_ignore_ascii_case("k")
+                                || c.eq_ignore_ascii_case("m")
+                                || c.as_str() == ","
+                    ) =>
             {
                 Some(Message::GlobalEvent(ev))
             }
@@ -1494,16 +1586,14 @@ impl ScApp {
                 event::Status::Ignored,
             ) if modifiers.is_empty() => Some(Message::GlobalEvent(ev)),
             (
-                Event::Mouse(mouse::Event::ButtonPressed(
-                    mouse::Button::Back | mouse::Button::Forward,
-                )),
+                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Back | mouse::Button::Forward)),
                 _,
             ) => Some(Message::GlobalEvent(ev)),
             _ => None,
         });
 
         // Suspend all periodic timers when hidden in tray or minimized (`0 Hz` idle CPU).
-        // The 16ms (~60 fps) clock runs strictly while visible AND (playing, finishing a bounded
+        // The selected clock runs strictly while visible AND (playing, finishing a bounded
         // UI transition, or rendering active falling snow outside Mini-Player); animated GIF/WebP
         // alone runs <= 30 Hz.
         if self.window_hidden || self.window_minimized {
@@ -1512,26 +1602,156 @@ impl ScApp {
             let mut subs = vec![
                 audio_sub, native_sub, open_sub, resize_sub, close_sub, focus_sub, events_sub,
             ];
-            if self.discord_enabled {
-                subs.push(iced::time::every(Duration::from_secs(5)).map(|_| Message::StatusTick));
+            if self.motion.scrolling() {
+                subs.push(event::listen_with(|event, _, _| match event {
+                    Event::Mouse(
+                        mouse::Event::WheelScrolled { .. } | mouse::Event::ButtonPressed(_),
+                    )
+                    | Event::Touch(_) => Some(Message::CancelShelfScroll),
+                    _ => None,
+                }));
             }
             let is_playing = self.player_snapshot.state == PlayerState::Playing;
             let snow_active = self.snow_enabled_and_visible();
-            let needs_60hz = is_playing || self.motion.has_active() || snow_active;
-            if needs_60hz {
-                subs.push(
-                    iced::time::every(Duration::from_millis(16)).map(Message::AnimTick),
-                );
-            } else if self.bg_frames.len() > 1 {
-                subs.push(
-                    iced::time::every(Duration::from_millis(33)).map(Message::BgFrameTick),
-                );
+            if let Some(fps) = self.rate().target_fps()
+                && (is_playing || self.motion.has_active() || snow_active)
+            {
+                let ticks = if fps > 60 {
+                    window::frames()
+                } else {
+                    iced::time::every(Duration::from_millis(1000 / u64::from(fps)))
+                };
+                subs.push(ticks.map(Message::AnimTick));
+            } else if self.rate() != AnimationFps::Off && self.bg_frames.len() > 1 {
+                subs.push(iced::time::every(Duration::from_millis(33)).map(Message::BgFrameTick));
             }
             Subscription::batch(subs)
         }
     }
 
+    fn switch_values(&self) -> [bool; 7] {
+        [
+            self.draft_bg_auto_accent,
+            self.draft_proxy_enabled,
+            self.draft_ytdlp_fallback,
+            self.draft_discord_enabled,
+            self.draft_minimize_to_tray,
+            self.draft_global_hotkeys,
+            self.new_playlist_public,
+        ]
+    }
+
+    // Reconcile transitions after every path, including async successes and early
+    // returns. Snapshot identities only, never the playlist or image data.
     fn update(&mut self, msg: Message) -> Task<Message> {
+        let old_rate = self.rate();
+        let before = self.modal.clone();
+        let track = self.player_snapshot.track.as_ref().map(|t| t.id);
+        let switches = self.switch_values();
+        let theme = self.effective_theme_mode();
+        let task = self.handle_message(msg);
+        let now = Instant::now();
+        if self.modal != before {
+            self.motion.device_menu = crate::motion::OverlayMotion::hidden();
+            for hover in &mut self.motion.switch_hover {
+                hover.snap(0.0);
+            }
+            if self.modal.is_some() {
+                self.exiting_modal = None;
+                self.motion.start_modal_enter(now);
+                let values = self.switch_values();
+                for (thumb, value) in self.motion.switches.iter_mut().zip(values) {
+                    thumb.snap(f32::from(value));
+                }
+            } else if self.mini_player_mode {
+                self.motion.modal_enter = crate::motion::OverlayMotion::hidden();
+            } else {
+                self.exiting_modal = before;
+                self.motion.start_modal_exit(now);
+            }
+        } else if self.modal.is_some() {
+            let values = self.switch_values();
+            for ((thumb, old), value) in self.motion.switches.iter_mut().zip(switches).zip(values) {
+                if old != value {
+                    thumb.go_eased(f32::from(value), TOGGLE_SLIDE_DURATION, Easing::OutQuart, now);
+                }
+            }
+        }
+        if theme != self.effective_theme_mode() {
+            self.motion.dark_mix.go_eased(
+                f32::from(self.effective_theme_mode() == ThemeMode::Amoled),
+                ACCENT_TRANSITION_DURATION,
+                Easing::InOutSine,
+                now,
+            );
+        }
+        self.motion.set_eq_popover_open(self.eq_popover_open, now);
+        self.motion.set_account_menu_open(self.account_menu_open, now);
+        if track != self.player_snapshot.track.as_ref().map(|t| t.id) {
+            self.motion.track_changed(track, now);
+        }
+        if self.window_hidden || self.window_minimized {
+            self.motion.settle_all();
+        }
+        let rate = self.rate();
+        self.motion.apply_rate(rate);
+        if rate == AnimationFps::Off && old_rate != rate {
+            self.visualizer.reset();
+            self.visual_level = 0.0;
+        }
+        if rate != old_rate
+            || self.window_hidden
+            || self.window_minimized
+            || !(self.motion.has_active()
+                || self.snow_enabled_and_visible()
+                || self.player_snapshot.state == PlayerState::Playing)
+        {
+            self.gate = Default::default();
+            self.last_anim_tick = None;
+        }
+        self.finish_transitions();
+        task
+    }
+
+    fn finish_transitions(&mut self) {
+        if let Some((from, to, entering)) = self.mini_bounds_anim {
+            let t = self.motion.mini_transition.value().clamp(0.0, 1.0);
+            if self.motion.mini_transition.is_active() {
+                let rect = native::interpolate_window_rect(from, to, t);
+                self.native.set_window_rect_no_activate(rect, entering);
+            } else {
+                self.mini_bounds_anim = None;
+                if entering {
+                    self.native.set_window_rect_no_activate(to, true);
+                    self.native.set_always_on_top(true);
+                } else {
+                    let _ = self.native.restore_saved_window_bounds();
+                    self.native.set_always_on_top(false);
+                }
+            }
+        }
+
+        self.motion
+            .modal_enter
+            .opacity
+            .clear_if_closed(&mut self.exiting_modal);
+        self.motion.toast_enter.clear_if_closed(&mut self.toast);
+        if !matches!(
+            self.modal.as_ref().or(self.exiting_modal.as_ref()),
+            Some(ActiveModal::EditProfile)
+        ) {
+            self.draft_profile_avatar = None;
+            self.draft_profile_banner = None;
+        }
+        if !self.motion.hero_glow.is_active() {
+            self.previous_glow = None;
+        }
+        if !self.motion.canvas_glow.is_active() {
+            self.previous_canvas_glow = None;
+        }
+    }
+
+    fn handle_message(&mut self, msg: Message) -> Task<Message> {
         match msg {
             Message::Noop => Task::none(),
             Message::WindowOpened(id) => {
@@ -1635,19 +1855,13 @@ impl ScApp {
             Message::GlobalEvent(ev) => self.handle_hotkey(ev),
 
             Message::Navigate(route) => {
-                let now = Instant::now();
                 self.account_menu_open = false;
-                self.motion.set_account_menu_open(false, now);
                 self.eq_popover_open = false;
-                self.motion.set_eq_popover_open(false, now);
                 self.navigate_to(route, true)
             }
             Message::NavigateBack => {
-                let now = Instant::now();
                 self.account_menu_open = false;
-                self.motion.set_account_menu_open(false, now);
                 self.eq_popover_open = false;
-                self.motion.set_eq_popover_open(false, now);
                 if let Some(prev) = pop_history(&mut self.history_back, &mut self.history_forward, &self.route) {
                     self.navigate_to(prev, false)
                 } else {
@@ -1655,16 +1869,27 @@ impl ScApp {
                 }
             }
             Message::NavigateForward => {
-                let now = Instant::now();
                 self.account_menu_open = false;
-                self.motion.set_account_menu_open(false, now);
                 self.eq_popover_open = false;
-                self.motion.set_eq_popover_open(false, now);
                 if let Some(next) = pop_history(&mut self.history_forward, &mut self.history_back, &self.route) {
                     self.navigate_to(next, false)
                 } else {
                     Task::none()
                 }
+            }
+            Message::CardLeft(key) => {
+                self.motion.leave_card(&key, Instant::now());
+                Task::none()
+            }
+            Message::SwitchHover(index, hovered) => {
+                if let Some(tween) = self.motion.switch_hover.get_mut(index) {
+                    tween.go(f32::from(hovered), Duration::from_millis(150), Instant::now());
+                }
+                Task::none()
+            }
+            Message::DeviceMenu(open) => {
+                self.motion.set_device_menu(open, Instant::now());
+                Task::none()
             }
             Message::CardHovered(key) => {
                 self.motion.set_hovered_card(key, Instant::now());
@@ -1675,7 +1900,6 @@ impl ScApp {
                 self.queue_open = !self.queue_open;
                 if self.queue_open && self.eq_popover_open {
                     self.eq_popover_open = false;
-                    self.motion.set_eq_popover_open(false, now);
                 }
                 self.motion.set_queue_open(self.queue_open, now);
                 Task::none()
@@ -1684,18 +1908,14 @@ impl ScApp {
                 if self.mini_player_mode {
                     return Task::none();
                 }
-                let now = Instant::now();
                 self.eq_popover_open = !self.eq_popover_open;
                 if self.eq_popover_open {
                     self.account_menu_open = false;
-                    self.motion.set_account_menu_open(false, now);
                 }
-                self.motion.set_eq_popover_open(self.eq_popover_open, now);
                 Task::none()
             }
             Message::CloseEqPopover => {
                 self.eq_popover_open = false;
-                self.motion.set_eq_popover_open(false, Instant::now());
                 Task::none()
             }
             Message::OpenEqFromSettings => {
@@ -1705,53 +1925,40 @@ impl ScApp {
                     Task::none()
                 };
                 if !self.mini_player_mode {
-                    let now = Instant::now();
                     self.eq_popover_open = true;
-                    self.motion.set_eq_popover_open(true, now);
                 }
                 close_task
             }
             Message::ToggleAccountMenu => {
-                let now = Instant::now();
                 self.account_menu_open = !self.account_menu_open;
                 if self.account_menu_open {
                     self.eq_popover_open = false;
-                    self.motion.set_eq_popover_open(false, now);
                 }
-                self.motion
-                    .set_account_menu_open(self.account_menu_open, now);
                 Task::none()
             }
             Message::CloseAccountMenu => {
                 self.account_menu_open = false;
-                self.motion.set_account_menu_open(false, Instant::now());
                 Task::none()
             }
             Message::OpenSignIn => {
-                let now = Instant::now();
                 self.account_menu_open = false;
-                self.motion.set_account_menu_open(false, now);
                 self.eq_popover_open = false;
-                self.motion.set_eq_popover_open(false, now);
                 self.auth_error = None;
                 self.token_revealed = false;
-                self.exiting_modal = None;
                 self.modal = Some(ActiveModal::SignIn);
-                self.motion.start_modal_enter(now);
                 Task::none()
             }
             Message::OpenSettings => self.open_settings_modal(false),
             Message::OpenSettingsAdvanced => {
-                self.toast = None;
+                self.motion.close_toast(Instant::now());
                 self.open_settings_modal(true)
             }
             Message::OpenAddToPlaylist(track_id) => {
-                let now = Instant::now();
+                if self.pending_edit.is_some() || self.add_playlist_busy {
+                    return Task::none();
+                }
                 self.account_menu_open = false;
-                self.motion.set_account_menu_open(false, now);
                 self.eq_popover_open = false;
-                self.motion.set_eq_popover_open(false, now);
-                self.exiting_modal = None;
                 if self.user.is_none() {
                     self.modal = Some(ActiveModal::SignIn);
                 } else {
@@ -1763,18 +1970,14 @@ impl ScApp {
                     self.add_playlist_error = None;
                     self.modal = Some(ActiveModal::AddToPlaylist(track_id));
                 }
-                self.motion.start_modal_enter(now);
-                Task::none()
+                self.load_playlist_memberships()
             }
             Message::OpenEditProfile => {
                 let Some(profile) = self.active_profile.clone() else {
                     return Task::none();
                 };
-                let now = Instant::now();
                 self.account_menu_open = false;
-                self.motion.set_account_menu_open(false, now);
                 self.eq_popover_open = false;
-                self.motion.set_eq_popover_open(false, now);
                 self.draft_profile_username = profile.username;
                 self.draft_profile_city = profile.city;
                 self.draft_profile_country = profile.country;
@@ -1783,9 +1986,7 @@ impl ScApp {
                 self.draft_profile_banner = None;
                 self.edit_profile_saving = false;
                 self.edit_profile_error = None;
-                self.exiting_modal = None;
                 self.modal = Some(ActiveModal::EditProfile);
-                self.motion.start_modal_enter(now);
                 Task::none()
             }
             Message::CloseModal => {
@@ -1815,7 +2016,6 @@ impl ScApp {
                             background::remove_managed_background_file(&p, &themes_dir);
                         }
                     }
-                    self.settings_search.clear();
                     self.draft_proxy_revealed = false;
                     self.draft_datadome_input.clear();
                     self.draft_datadome_dirty = false;
@@ -1846,14 +2046,8 @@ impl ScApp {
                             self.spawn_load_background(self.custom_bg_path.clone(), self.bg_blur);
                     }
                 }
-                if matches!(self.modal, Some(ActiveModal::EditProfile)) {
-                    self.draft_profile_avatar = None;
-                    self.draft_profile_banner = None;
-                }
-                if let Some(prev_modal) = self.modal.take() {
-                    self.exiting_modal = Some(prev_modal);
-                    self.motion.start_modal_exit(Instant::now());
-                }
+                self.membership_task = None;
+                self.modal = None;
                 self.auth_error = None;
                 self.settings_error = None;
                 self.edit_profile_error = None;
@@ -1862,10 +2056,18 @@ impl ScApp {
             }
 
             Message::RefreshDiscover => self.fetch_discover_task(),
-            Message::ScrollShelf { index, delta_x } => operation::scroll_by(
-                home::shelf_scroll_id(index),
-                iced::widget::scrollable::AbsoluteOffset { x: delta_x, y: 0.0 },
-            ),
+            Message::ScrollShelf { index, delta_x } => {
+                if self.rate() == AnimationFps::Off {
+                    return operation::scroll_by(home::shelf_scroll_id(index),
+                        iced::widget::scrollable::AbsoluteOffset { x: delta_x, y: 0.0 });
+                }
+                self.motion.scroll_shelf(index, delta_x, Instant::now());
+                Task::none()
+            }
+            Message::CancelShelfScroll => {
+                self.motion.cancel_scroll();
+                Task::none()
+            }
             Message::DiscoverLoaded { auth_epoch, result } => {
                 if auth_epoch != self.auth_epoch {
                     return Task::none();
@@ -1873,6 +2075,10 @@ impl ScApp {
                 self.discover_loading = false;
                 match result {
                     Ok(mut shelves) => {
+                        if self.route == NavRoute::Home && self.shelves.is_empty() && !shelves.is_empty()
+                        {
+                            self.motion.reveal_content(Instant::now());
+                        }
                         self.discover_error = None;
                         let _ = hydrate_shelf_playlist_artwork(&mut shelves, &self.playlists);
                         let urls: Vec<String> = shelves
@@ -1915,6 +2121,12 @@ impl ScApp {
                 self.feed_loading_more = false;
                 match result {
                     Ok((tracks, next_href)) => {
+                        if self.route == NavRoute::Feed
+                            && self.feed_tracks.is_empty()
+                            && !tracks.is_empty()
+                        {
+                            self.motion.reveal_content(Instant::now());
+                        }
                         self.feed_error = None;
                         self.feed_next_href = next_href;
                         let urls: Vec<String> = tracks
@@ -1941,13 +2153,25 @@ impl ScApp {
                 }
             }
             Message::RefreshLibrary => self.fetch_library_task(),
-            Message::LibraryLoaded { auth_epoch, result } => {
-                if auth_epoch != self.auth_epoch {
+            Message::LibraryLoaded {
+                seq,
+                auth_epoch,
+                result,
+            } => {
+                if seq != self.library_seq || auth_epoch != self.auth_epoch {
                     return Task::none();
                 }
                 self.library_loading = false;
                 match result {
                     Ok((likes, playlists)) => {
+                        if matches!(
+                            self.route,
+                            NavRoute::Likes | NavRoute::Library | NavRoute::Playlists
+                        ) && self.likes.is_empty()
+                            && self.playlists.is_empty()
+                        {
+                            self.motion.reveal_content(Instant::now());
+                        }
                         self.library_error = None;
                         self.liked_ids = likes.iter().map(|t| t.id).collect();
                         let like_urls: Vec<String> = likes
@@ -1964,6 +2188,7 @@ impl ScApp {
                         self.playlists = playlists;
                         self.sync_sidebar_pill(Instant::now());
                         Task::batch([
+                            self.load_playlist_memberships(),
                             self.queue_artwork_fetches_dim(like_urls, DIM_ROW),
                             self.queue_artwork_fetches_dim(playlist_urls, DIM_CARD),
                             self.queue_artwork_fetches_dim(hydrated_shelf_urls, DIM_CARD),
@@ -1984,7 +2209,7 @@ impl ScApp {
                 };
                 self.motion
                     .library_tab_pos
-                    .go(pos, TAB_SLIDE_DURATION, Instant::now());
+                    .set_target(pos);
                 match tab {
                     LibraryTab::Playlists => {
                         let urls: Vec<String> = self
@@ -2019,6 +2244,9 @@ impl ScApp {
                 self.playlist_loading = false;
                 match result {
                     Ok((pl, tracks)) => {
+                        if self.active_playlist.is_none() {
+                            self.motion.reveal_content(Instant::now());
+                        }
                         self.playlist_error = None;
                         let mut urls = Vec::new();
                         if let Some(ref u) = pl.artwork_url {
@@ -2276,7 +2504,7 @@ impl ScApp {
                 };
                 self.motion
                     .profile_tab_pos
-                    .go(pos, TAB_SLIDE_DURATION, Instant::now());
+                    .set_target(pos);
                 if let Some(ref p) = self.active_profile {
                     return match tab {
                         ProfileTab::Playlists => {
@@ -2450,8 +2678,6 @@ impl ScApp {
                 self.edit_profile_saving = false;
                 match res {
                     Ok(()) => {
-                        self.draft_profile_avatar = None;
-                        self.draft_profile_banner = None;
                         self.modal = None;
                         let mut tasks = vec![self.show_toast(
                             "Profile updated.".to_string(),
@@ -2549,7 +2775,7 @@ impl ScApp {
                 };
                 self.motion
                     .search_tab_pos
-                    .go(pos, TAB_SLIDE_DURATION, Instant::now());
+                    .set_target(pos);
                 match tab {
                     SearchTab::Playlists => {
                         let urls: Vec<String> = self
@@ -2892,6 +3118,36 @@ impl ScApp {
                     .set_repeat(next != RepeatMode::Off, Instant::now());
                 self.send_audio(PlayerCommand::SetRepeat(next))
             }
+            Message::Scrub {
+                position,
+                detail,
+                dragged,
+                hovered,
+            } => {
+                self.motion.set_waveform_hovered(detail, hovered, Instant::now());
+                let duration = self.player_snapshot.duration.as_secs_f32();
+                let active = !detail
+                    || self.active_track_detail.as_ref().is_some_and(|d| {
+                        self.player_snapshot
+                            .track
+                            .as_ref()
+                            .is_some_and(|t| t.id == d.track.id)
+                    });
+                if !dragged && active && duration > 0.0 {
+                    self.motion.seek_to(
+                        self.player_snapshot.position.as_secs_f32() / duration,
+                        position.as_secs_f32() / duration,
+                        Instant::now(),
+                    );
+                } else {
+                    self.motion.end_seek();
+                }
+                self.update(if detail {
+                    Message::SeekTrackDetail(position)
+                } else {
+                    Message::SeekRequested(position)
+                })
+            }
             Message::SeekRequested(pos) => {
                 let clamped = if self.player_snapshot.duration.is_zero() {
                     pos
@@ -2992,6 +3248,9 @@ impl ScApp {
                             .as_ref()
                             .and_then(|t| t.artwork_url.as_deref())
                             == Some(url.as_str());
+                        if self.artwork.peek(&url).is_none() {
+                            self.motion.artwork_arrived(url, Instant::now());
+                        }
                         self.artwork.insert(decoded);
                         if is_active_cover {
                             self.cover_gradient = Some(grad);
@@ -3083,6 +3342,9 @@ impl ScApp {
                 Task::none()
             }
             Message::SubmitNewPlaylist(track_id) => {
+                if self.add_playlist_busy || self.pending_edit.is_some() {
+                    return Task::none();
+                }
                 let Some(token) = self.current_token() else {
                     self.modal = Some(ActiveModal::SignIn);
                     return Task::none();
@@ -3112,6 +3374,7 @@ impl ScApp {
                 match res {
                     Ok(msg) => {
                         self.modal = None;
+                        self.membership_task = None;
                         self.new_playlist_open = false;
                         self.new_playlist_title.clear();
                         Task::batch([
@@ -3134,42 +3397,49 @@ impl ScApp {
                     }
                 }
             }
-            Message::ConfirmAddToPlaylist {
+            Message::PlaylistMembershipLoaded {
+                seq,
                 playlist_id,
-                track_id,
+                result,
             } => {
-                let Some(token) = self.current_token() else {
-                    self.modal = Some(ActiveModal::SignIn);
+                if seq != self.membership_seq
+                    || !matches!(self.modal, Some(ActiveModal::AddToPlaylist(_)))
+                {
                     return Task::none();
-                };
-                self.modal = None;
-                let client = self.sc_client.clone();
-                Task::perform(
-                    async move {
-                        client
-                            .add_track_to_playlist(playlist_id, track_id as i64, &token)
-                            .await
-                            .map(|_| "Added track to playlist.".to_string())
-                            .map_err(|e| redact_credentials_in_text(&e.to_string()))
-                    },
-                    Message::AddedToPlaylist,
-                )
-            }
-            Message::AddedToPlaylist(res) => match res {
-                Ok(msg) => Task::batch([
-                    self.show_toast(msg, None, false, false),
-                    self.fetch_library_task(),
-                ]),
-                Err(err) => {
-                    if is_datadome_error(&err) {
-                        self.show_datadome_toast(
-                            "DataDome blocked playlist edit — paste datadome cookie in Settings -> Advanced",
-                        )
-                    } else {
-                        self.show_toast(err, None, false, true)
+                }
+                match result {
+                    Ok(ids) => {
+                        if let Some(pl) = self
+                            .playlists
+                            .iter_mut()
+                            .find(|p| p.numeric_id == Some(playlist_id))
+                        {
+                            pl.track_count = ids.len();
+                            pl.track_ids = ids;
+                            pl.track_ids_complete = true;
+                        }
+                    }
+                    Err(err) => {
+                        self.membership_failed.insert(playlist_id);
+                        self.add_playlist_error =
+                            Some("Could not check some playlists. Reopen to retry.".into());
+                        if is_datadome_error(&err) {
+                            return self.playlist_edit_error(err);
+                        }
                     }
                 }
-            },
+                Task::none()
+            }
+            Message::TogglePlaylistTrack {
+                playlist_id,
+                track_id,
+            } => self.edit_playlist(playlist_id, track_id, None),
+            Message::RemovePlaylistRow {
+                playlist_id,
+                track_id,
+                index,
+            } => self.edit_playlist(playlist_id, track_id, Some(index)),
+            Message::PlaylistEdited(result) => self.finish_playlist_edit(result),
 
             // Auth
             Message::TokenInputChanged(val) => {
@@ -3289,6 +3559,7 @@ impl ScApp {
                 self.token_input.clear();
                 self.likes.clear();
                 self.liked_ids.clear();
+                self.membership_task = None;
                 self.playlists.clear();
                 self.sync_sidebar_pill(Instant::now());
                 self.feed_tracks.clear();
@@ -3320,11 +3591,9 @@ impl ScApp {
             }
             Message::DraftThemeChanged(t) => {
                 self.draft_theme = t;
-                self.motion.theme_seg_pos.go(
-                    if t == ThemeMode::Amoled { 1.0 } else { 0.0 },
-                    TAB_SLIDE_DURATION,
-                    Instant::now(),
-                );
+                self.motion
+                    .theme_seg_pos
+                    .set_target(if t == ThemeMode::Amoled { 1.0 } else { 0.0 });
                 self.native
                     .apply_window_border(Some(native::border_rgb_for_theme(t)));
                 self.rebuild_glow_texture();
@@ -3455,6 +3724,14 @@ impl ScApp {
                 self.rebuild_canvas_glow_texture();
                 Task::none()
             }
+            Message::DraftRate(rate) => {
+                self.draft_fps = rate;
+                Task::none()
+            }
+            Message::DraftBackend(api) => {
+                self.draft_backend = api;
+                Task::none()
+            }
             Message::DraftSnowModeChanged(mode) => {
                 self.draft_snow_mode = mode;
                 self.snow
@@ -3534,14 +3811,9 @@ impl ScApp {
                 Task::none()
             }
             Message::OpenHotkeysModal => {
-                let now = Instant::now();
                 self.account_menu_open = false;
-                self.motion.set_account_menu_open(false, now);
                 self.eq_popover_open = false;
-                self.motion.set_eq_popover_open(false, now);
-                self.exiting_modal = None;
                 self.modal = Some(ActiveModal::Hotkeys);
-                self.motion.start_modal_enter(now);
                 Task::none()
             }
             Message::ToggleMiniPlayer => {
@@ -3549,9 +3821,7 @@ impl ScApp {
                 let entering = !self.mini_player_mode;
                 self.mini_player_mode = entering;
                 self.account_menu_open = false;
-                self.motion.set_account_menu_open(false, now);
                 self.eq_popover_open = false;
-                self.motion.set_eq_popover_open(false, now);
                 if entering {
                     self.modal = None;
                     self.exiting_modal = None;
@@ -3728,25 +3998,25 @@ impl ScApp {
             }
             Message::DraftProxySchemeSelected(scheme) => {
                 self.draft_proxy_url = rewrite_proxy_scheme(&self.draft_proxy_url, scheme);
-                self.motion.proxy_seg_pos.go(
-                    proxy_scheme_index(&self.draft_proxy_url),
-                    TAB_SLIDE_DURATION,
-                    Instant::now(),
-                );
+                self.motion
+                    .proxy_seg_pos
+                    .set_target(proxy_scheme_index(&self.draft_proxy_url));
                 Task::none()
             }
             Message::DraftProxyUrlChanged(u) => {
                 self.draft_proxy_url = u;
-                self.motion.proxy_seg_pos.go(
-                    proxy_scheme_index(&self.draft_proxy_url),
-                    TAB_SLIDE_DURATION,
-                    Instant::now(),
-                );
+                self.motion
+                    .proxy_seg_pos
+                    .set_target(proxy_scheme_index(&self.draft_proxy_url));
                 Task::none()
             }
             Message::ToggleProxyReveal => {
                 self.draft_proxy_revealed = !self.draft_proxy_revealed;
-                Task::none()
+                if self.draft_proxy_revealed {
+                    operation::focus("proxy-url").chain(operation::move_cursor_to_end("proxy-url"))
+                } else {
+                    Task::none()
+                }
             }
             Message::DraftDiscordEnabledChanged(b) => {
                 self.draft_discord_enabled = b;
@@ -3760,7 +4030,10 @@ impl ScApp {
                 self.draft_ytdlp_fallback = b;
                 Task::none()
             }
-            Message::YtdlpProbed(status) => {
+            Message::YtdlpProbed { seq, status } => {
+                if seq != self.ytdlp_probe_seq || self.ytdlp_downloading {
+                    return Task::none();
+                }
                 tracing::info!(
                     available = status.available,
                     version = ?status.version,
@@ -3774,8 +4047,9 @@ impl ScApp {
                 if self.ytdlp_downloading {
                     return Task::none();
                 }
+                self.ytdlp_probe_seq = self.ytdlp_probe_seq.wrapping_add(1);
                 self.ytdlp_downloading = true;
-                self.settings_error = None;
+                self.ytdlp_error = None;
                 let proxy_enabled = self.proxy_enabled;
                 let proxy_url = self.proxy_url.clone();
                 Task::perform(
@@ -3808,7 +4082,7 @@ impl ScApp {
                     }
                     Err(err) => {
                         tracing::warn!(error = %err, "yt-dlp download failed");
-                        self.settings_error = Some(format!("yt-dlp download failed: {err}"));
+                        self.ytdlp_error = Some(crate::models::truncate_ellipsis(&err, 120));
                         self.show_toast(
                             format!("yt-dlp download failed: {err}"),
                             None,
@@ -3819,6 +4093,7 @@ impl ScApp {
                 }
             }
             Message::DraftAudioDeviceChanged(d) => {
+                self.motion.set_device_menu(false, Instant::now());
                 self.draft_audio_device = d;
                 Task::none()
             }
@@ -3854,7 +4129,7 @@ impl ScApp {
                 self.proxy_test_result = Some(details);
                 Task::none()
             }
-            Message::SaveSettings => {
+            Message::SaveSettings | Message::SaveAndRestart => {
                 if self.settings_saving {
                     return Task::none();
                 }
@@ -3886,6 +4161,13 @@ impl ScApp {
                 let dd_dirty = self.draft_datadome_dirty;
                 let dd_input = self.draft_datadome_input.clone();
 
+                if matches!(msg, Message::SaveAndRestart) && self.settings_path.is_none() {
+                    self.settings_error = Some("Cannot restart without a settings file.".to_owned());
+                    return Task::none();
+                }
+                self.restart_pending = matches!(msg, Message::SaveAndRestart);
+                let fps = self.draft_fps;
+                let backend = self.draft_backend;
                 self.settings_saving = true;
                 self.settings_error = None;
                 self.settings_save_seq = self.settings_save_seq.wrapping_add(1);
@@ -3915,6 +4197,8 @@ impl ScApp {
                         next.panel_opacity = draft_panel_opacity;
                         next.bg_auto_accent = draft_bg_auto_accent;
                         next.ambient_glow_intensity = draft_ambient_glow_intensity;
+                        next.animation_fps = fps;
+                        next.render_backend = backend;
                         next.snow_mode = draft_snow_mode;
                         next.visualizer_mode = draft_visualizer_mode;
                         // EQ & volume normalization persist immediately from the main-screen EQ
@@ -3969,6 +4253,7 @@ impl ScApp {
                     return Task::none();
                 }
                 self.settings_saving = false;
+                let restart = std::mem::take(&mut self.restart_pending);
                 match result {
                     Ok(saved) => {
                         let prev_bg_path = self.custom_bg_path.clone();
@@ -4011,6 +4296,7 @@ impl ScApp {
                         self.draft_bg_auto_accent = saved.bg_auto_accent;
                         self.ambient_glow_intensity = saved.ambient_glow_intensity;
                         self.draft_ambient_glow_intensity = saved.ambient_glow_intensity;
+                        self.animation_fps = saved.animation_fps;
                         self.snow_mode = saved.snow_mode;
                         self.draft_snow_mode = saved.snow_mode;
                         self.visualizer_mode = saved.visualizer_mode;
@@ -4033,7 +4319,6 @@ impl ScApp {
                         if saved.visualizer_mode == VisualizerMode::Off {
                             self.visualizer.reset();
                         }
-                        self.settings_search.clear();
                         if theme_changed {
                             self.rebuild_glow_texture();
                         }
@@ -4052,12 +4337,15 @@ impl ScApp {
                         if !saved.discord_rpc_enabled {
                             self.discord.clear();
                         }
-                        self.discord_status = self.discord.status();
                         self.draft_proxy_revealed = false;
                         self.draft_datadome_input.clear();
                         self.draft_datadome_dirty = false;
                         self.modal = None;
                         self.settings_error = None;
+                        if restart {
+                            crate::RESTART.store(true, std::sync::atomic::Ordering::Release);
+                            return self.update(Message::QuitApp);
+                        }
                         // Avoid tearing down and recreating the active cpal stream when only
                         // proxy/theme/behavior settings changed; only reset yt-dlp / stall cache
                         // when proxy config changed or fallback was turned off.
@@ -4101,12 +4389,12 @@ impl ScApp {
             }
 
             Message::DismissToast => {
-                self.toast = None;
+                self.motion.close_toast(Instant::now());
                 Task::none()
             }
             Message::ToastTimerFired(seq) => {
                 if seq == self.toast_seq {
-                    self.toast = None;
+                    self.motion.close_toast(Instant::now());
                 }
                 Task::none()
             }
@@ -4124,6 +4412,12 @@ impl ScApp {
                 Task::none()
             }
             Message::AnimTick(now) => {
+                let Some(fps) = self.rate().target_fps() else {
+                    return Task::none();
+                };
+                if fps > 60 && !self.gate.ready(now, fps) {
+                    return Task::none();
+                }
                 let suspended = self.window_hidden || self.window_minimized;
                 let dt_secs = self
                     .last_anim_tick
@@ -4161,36 +4455,14 @@ impl ScApp {
                     self.advance_bg_frame_if_due(now);
                 }
 
-                self.motion.step(now, is_playing, self.visual_level);
+                let scroll = self.motion.step(now, is_playing, self.visual_level);
 
-                if self.modal.is_none()
-                    && self.exiting_modal.is_some()
-                    && !self.motion.modal_enter.is_active()
-                    && self.motion.modal_enter.value() <= 0.001
-                {
-                    self.exiting_modal = None;
+                if let Some((index, x)) = scroll {
+                    return operation::scroll_by(
+                        home::shelf_scroll_id(index),
+                        iced::widget::scrollable::AbsoluteOffset { x, y: 0.0 },
+                    );
                 }
-
-                if let Some((from, to, entering)) = self.mini_bounds_anim {
-                    let t = self.motion.mini_transition.value().clamp(0.0, 1.0);
-                    if self.motion.mini_transition.is_active() {
-                        let rect = native::interpolate_window_rect(from, to, t);
-                        self.native.set_window_rect_no_activate(rect, entering);
-                    } else {
-                        self.mini_bounds_anim = None;
-                        if entering {
-                            self.native.set_window_rect_no_activate(to, true);
-                            self.native.set_always_on_top(true);
-                        } else {
-                            let _ = self.native.restore_saved_window_bounds();
-                            self.native.set_always_on_top(false);
-                        }
-                    }
-                }
-                Task::none()
-            }
-            Message::StatusTick => {
-                self.discord_status = self.discord.status();
                 Task::none()
             }
             Message::CheckForUpdates => {
@@ -4249,13 +4521,13 @@ impl ScApp {
                 self.library_tab = LibraryTab::Likes;
                 self.motion
                     .library_tab_pos
-                    .go(0.0, TAB_SLIDE_DURATION, now);
+                    .set_target(0.0);
             }
             NavRoute::Playlists => {
                 self.library_tab = LibraryTab::Playlists;
                 self.motion
                     .library_tab_pos
-                    .go(1.0, TAB_SLIDE_DURATION, now);
+                    .set_target(1.0);
                 let urls: Vec<String> = self
                     .playlists
                     .iter()
@@ -4295,6 +4567,8 @@ impl ScApp {
             _ => {}
         }
         if route_changed {
+            self.motion.cancel_scroll();
+            self.motion.content.snap(1.0);
             self.motion.start_route_enter(now);
             self.motion.set_hovered_card(None, now);
             if matches!(self.route, NavRoute::TrackDetail(_)) {
@@ -4318,6 +4592,14 @@ impl ScApp {
 
     fn handle_native_event(&mut self, ev: NativeEvent) -> Task<Message> {
         match ev {
+            #[cfg(windows)]
+            NativeEvent::Activate => {
+                self.window_hidden = false;
+                self.window_minimized = false;
+                self.last_anim_tick = None;
+                self.native.set_window_visible(true);
+                Task::none()
+            }
             NativeEvent::TrayToggleWindow => {
                 let show = self.window_hidden || !self.native.is_window_shown();
                 self.window_hidden = !show;
@@ -4405,7 +4687,9 @@ impl ScApp {
                     self.update(Message::ToggleEqPopover)
                 }
                 Key::Named(key::Named::Escape) => {
-                    if self.modal.is_some() {
+                    if self.motion.device_menu.opacity.target() > 0.0 {
+                        self.update(Message::DeviceMenu(false))
+                    } else if self.modal.is_some() {
                         self.update(Message::CloseModal)
                     } else if self.eq_popover_open {
                         self.update(Message::CloseEqPopover)
@@ -4998,6 +5282,7 @@ impl ScApp {
 
     fn view(&self) -> Element<'_, Message> {
         let pal = self.active_palette();
+        let artwork = self.artwork.view(&self.motion);
         let bar = titlebar::view(
             &self.search_query,
             !self.history_back.is_empty(),
@@ -5005,10 +5290,10 @@ impl ScApp {
             self.proxy_enabled,
             &self.proxy_url,
             self.discord_enabled,
-            &self.discord_status,
+            &self.discord.status(),
             self.available_update.as_ref(),
             self.user.as_ref(),
-            &self.artwork,
+            artwork,
             pal,
         );
 
@@ -5026,7 +5311,7 @@ impl ScApp {
 
         let active_author_id = self.lookup_active_author_id(active_id);
         let stage_width =
-            (self.window_width - 216.0 - if self.queue_open { 296.0 } else { 0.0 }).max(320.0);
+            (self.window_width - 216.0 - 296.0 * self.motion.queue_slide.value()).max(320.0);
 
         let waveform_energy = if self.player_snapshot.state == PlayerState::Playing && !self.window_hidden {
             (self.visual_level * 0.65 + self.motion.playhead_spring.value().clamp(0.0, 1.0) * 0.35)
@@ -5034,12 +5319,14 @@ impl ScApp {
         } else {
             0.0
         };
-        let main_content: Element<'_, Message> = match &self.route {
+        // Recreate only the lightweight placeholder while the first result fades in.
+        // Keeping it above the content avoids flashing an empty stage over wallpaper.
+        let stage_view = |placeholder: bool, pal: AppPalette| match &self.route {
             NavRoute::Home => home::view(
-                &self.shelves,
-                self.discover_loading,
+                if placeholder { &[] } else { &self.shelves },
+                placeholder || self.discover_loading,
                 self.discover_error.as_deref(),
-                &self.artwork,
+                artwork,
                 active_id,
                 is_playing,
                 &self.motion,
@@ -5047,12 +5334,12 @@ impl ScApp {
             ),
             NavRoute::Feed => library::view_feed(
                 self.user.is_some(),
-                &self.feed_tracks,
+                if placeholder { &[] } else { &self.feed_tracks },
                 self.feed_next_href.is_some(),
-                self.feed_loading,
+                placeholder || self.feed_loading,
                 self.feed_loading_more,
                 self.feed_error.as_deref(),
-                &self.artwork,
+                artwork,
                 &self.liked_ids,
                 &self.unavailable_tracks,
                 active_id,
@@ -5064,11 +5351,11 @@ impl ScApp {
             NavRoute::Library | NavRoute::Likes | NavRoute::Playlists => library::view_library(
                 self.user.is_some(),
                 self.library_tab,
-                &self.likes,
-                &self.playlists,
-                self.library_loading,
+                if placeholder { &[] } else { &self.likes },
+                if placeholder { &[] } else { &self.playlists },
+                placeholder || self.library_loading,
                 self.library_error.as_deref(),
-                &self.artwork,
+                artwork,
                 &self.liked_ids,
                 &self.unavailable_tracks,
                 active_id,
@@ -5084,7 +5371,7 @@ impl ScApp {
                 &self.search_results,
                 self.search_loading,
                 self.search_error.as_deref(),
-                &self.artwork,
+                artwork,
                 &self.liked_ids,
                 &self.unavailable_tracks,
                 active_id,
@@ -5095,12 +5382,22 @@ impl ScApp {
                 pal,
             ),
             NavRoute::PlaylistDetail(_) => library::view_playlist_detail(
-                self.active_playlist.as_ref(),
-                &self.active_playlist_tracks,
-                self.playlist_loading,
+                if placeholder {
+                    None
+                } else {
+                    self.active_playlist.as_ref()
+                },
+                self.user.as_ref().map(|user| user.id),
+                self.pending_edit.is_some(),
+                if placeholder {
+                    &[]
+                } else {
+                    &self.active_playlist_tracks
+                },
+                placeholder || self.playlist_loading,
                 self.playlist_error.as_deref(),
-                &self.artwork,
-                &self.glow_handle,
+                artwork,
+                (&self.glow_handle, self.previous_glow.as_ref()),
                 &self.liked_ids,
                 &self.unavailable_tracks,
                 active_id,
@@ -5133,8 +5430,8 @@ impl ScApp {
                     self.comment_posting,
                     self.comment_error.as_deref(),
                     self.user.is_some(),
-                    &self.artwork,
-                    &self.glow_handle,
+                    artwork,
+                    (&self.glow_handle, self.previous_glow.as_ref()),
                     &self.motion,
                     pal,
                 )
@@ -5146,8 +5443,8 @@ impl ScApp {
                 self.profile_loading,
                 self.profile_error.as_deref(),
                 self.follow_busy,
-                &self.artwork,
-                &self.glow_handle,
+                artwork,
+                (&self.glow_handle, self.previous_glow.as_ref()),
                 &self.liked_ids,
                 &self.unavailable_tracks,
                 active_id,
@@ -5159,10 +5456,18 @@ impl ScApp {
             ),
         };
 
+        let reveal = self.motion.content.value();
+        let mut main_content = iced::widget::Stack::new().push(stage_view(false, pal.faded(reveal)));
+        if self.motion.content.is_active() {
+            let placeholder = stage_view(true, pal.faded(1.0 - reveal));
+            main_content = main_content.push(canvas_widgets::passive_when(placeholder, true));
+        }
+
         let route_p = self.motion.route_enter.value().clamp(0.0, 1.0);
-        let stage_inner: Element<'_, Message> = if route_p < 0.999 {
-            let offset_top = 6.0 * (1.0 - route_p);
-            let scrim_a = 0.38 * (1.0 - route_p);
+        // Preserve the same widget tree when motion ends so scroll positions survive.
+        let stage_inner: Element<'_, Message> = {
+            let offset_top = 8.0 * (1.0 - route_p);
+            let scrim_a = 0.56 * (1.0 - route_p);
             let shifted = iced::widget::container(main_content)
                 .width(Length::Fill)
                 .height(Length::Fill)
@@ -5183,10 +5488,17 @@ impl ScApp {
                     ..Default::default()
                 });
             iced::widget::stack![shifted, scrim].into()
-        } else {
-            main_content
         };
 
+        // Container::clip restricts the viewport only. A second stack layer
+        // also applies a renderer scissor to nested horizontal artwork strips.
+        let stage_inner = iced::widget::stack![
+            iced::widget::Space::new()
+                .width(Length::Fill)
+                .height(Length::Fill),
+            stage_inner,
+        ]
+        .clip(true);
         let stage = if pal.has_backdrop {
             iced::widget::container(stage_inner)
                 .width(Length::Fill)
@@ -5203,50 +5515,14 @@ impl ScApp {
         let is_liked = active_id.is_some_and(|id| self.liked_ids.contains(&id));
 
         if self.mini_player_mode {
-            let mut mini_layers: Vec<Element<'_, Message>> = Vec::with_capacity(5);
-            if pal.has_backdrop {
-                mini_layers.push(
-                    iced::widget::container(iced::widget::space::horizontal())
-                        .width(Length::Fill)
-                        .height(Length::Fill)
-                        .style(move |_| theme::canvas_bg(pal))
-                        .into(),
-                );
-                if let Some(frame) = self.bg_frames.get(self.bg_frame_idx) {
-                    mini_layers.push(
-                        Image::new(frame.handle.clone())
-                            .width(Length::Fill)
-                            .height(Length::Fill)
-                            .content_fit(ContentFit::Cover)
-                            .filter_method(FilterMethod::Linear)
-                            .into(),
-                    );
-                    let dim = self.effective_bg_dim().max(0.68);
-                    let base = pal.canvas;
-                    mini_layers.push(
-                        iced::widget::container(iced::widget::space::horizontal())
-                            .width(Length::Fill)
-                            .height(Length::Fill)
-                            .style(move |_| iced::widget::container::Style {
-                                background: Some(
-                                    iced::Color::from_rgba(base.r, base.g, base.b, dim).into(),
-                                ),
-                                ..Default::default()
-                            })
-                            .into(),
-                    );
-                }
-                if let Some(ref glow) = self.canvas_glow_handle {
-                    mini_layers.push(canvas_widgets::canvas_ambient_glow_layer(glow));
-                }
-            }
+            let mut mini_layers = vec![self.backdrop(pal, 0.68)];
             mini_layers.push(mini_player::view(
                 &self.player_snapshot,
                 &self.waveform_peaks,
                 waveform_energy,
                 self.effective_visualizer_mode(),
                 &self.visualizer,
-                &self.artwork,
+                artwork,
                 is_liked,
                 &self.motion,
                 pal,
@@ -5281,21 +5557,22 @@ impl ScApp {
 
         let mut middle = iced::widget::row![nav, stage].height(Length::Fill);
         let q_frac = self.motion.queue_slide.value().clamp(0.0, 1.0);
-        if q_frac > 0.001 {
+        if !self.motion.queue_slide.closed() {
             let clipped_w = (296.0 * q_frac).round().max(1.0);
-            middle = middle.push(canvas_widgets::clipped_slide(
+            let drawer = canvas_widgets::clipped_slide(
                 queue_drawer::view(
                     self.queue_tab,
                     &self.queue_tracks,
                     self.queue_current_index,
                     &self.play_history,
                     self.saving_queue_playlist,
-                    &self.artwork,
-                    pal,
+                    artwork,
+                    pal.faded(self.motion.queue_alpha.value()),
                 ),
                 296.0,
                 clipped_w,
-            ));
+            );
+            middle = middle.push(canvas_widgets::passive_when(drawer, !self.queue_open));
         }
 
         let is_drm = self.player_snapshot.state == PlayerState::DrmBlocked
@@ -5306,7 +5583,7 @@ impl ScApp {
             waveform_energy,
             self.effective_visualizer_mode(),
             &self.visualizer,
-            &self.artwork,
+            artwork,
             is_liked,
             is_drm,
             self.queue_open,
@@ -5338,62 +5615,22 @@ impl ScApp {
             .style(move |_| theme::canvas_bg(pal))
         };
 
-        let mut layers: Vec<Element<'_, Message>> = Vec::with_capacity(6);
-        if pal.has_backdrop {
-            // Solid base layer behind wallpaper/scrim/glow so transparent areas stay theme-pure.
-            layers.push(
-                iced::widget::container(iced::widget::space::horizontal())
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .style(move |_| theme::canvas_bg(pal))
-                    .into(),
-            );
-            if let Some(frame) = self.bg_frames.get(self.bg_frame_idx) {
-                layers.push(
-                    Image::new(frame.handle.clone())
-                        .width(Length::Fill)
-                        .height(Length::Fill)
-                        .content_fit(ContentFit::Cover)
-                        .filter_method(FilterMethod::Linear)
-                        .into(),
-                );
-                let dim = self.effective_bg_dim();
-                if dim > 0.001 {
-                    let base = pal.canvas;
-                    layers.push(
-                        iced::widget::container(iced::widget::space::horizontal())
-                            .width(Length::Fill)
-                            .height(Length::Fill)
-                            .style(move |_| iced::widget::container::Style {
-                                background: Some(
-                                    iced::Color::from_rgba(base.r, base.g, base.b, dim).into(),
-                                ),
-                                ..Default::default()
-                            })
-                            .into(),
-                    );
-                }
-            }
-            if let Some(ref glow) = self.canvas_glow_handle {
-                layers.push(canvas_widgets::canvas_ambient_glow_layer(glow));
-            }
-        }
-        layers.push(shell.into());
+        let mut layers = vec![self.backdrop(pal, 0.0), shell.into()];
 
-        let acct_p = self.motion.account_menu.value().clamp(0.0, 1.0);
-        if (self.account_menu_open || acct_p > 0.005)
+        if (self.account_menu_open || !self.motion.account_menu.opacity.closed())
             && let Some(ref user) = self.user
         {
             layers.push(modals::view_account_menu(
                 user,
-                acct_p,
+                self.motion.account_menu,
                 self.account_menu_open,
                 pal,
             ));
+        } else {
+            layers.push(iced::widget::Space::new().into());
         }
 
-        let eq_p = self.motion.eq_popover.value().clamp(0.0, 1.0);
-        if !self.mini_player_mode && (self.eq_popover_open || eq_p > 0.005) {
+        if !self.mini_player_mode && (self.eq_popover_open || !self.motion.eq_popover.opacity.closed()) {
             layers.push(modals::view_eq_popover(
                 modals::EqPopoverView {
                     enabled: self.eq_enabled,
@@ -5402,36 +5639,16 @@ impl ScApp {
                     bands_db: self.eq_bands_db,
                     volume_normalization: self.volume_normalization,
                     norm_thumb: self.motion.norm_toggle_pos.value(),
-                    progress: eq_p,
+                    motion: self.motion.eq_popover,
                     interactive: self.eq_popover_open,
                 },
                 pal,
             ));
+        } else {
+            layers.push(iced::widget::Space::new().into());
         }
 
-        if let Some(ref toast) = self.toast {
-            let toast_p = self.motion.toast_enter.value().clamp(0.0, 1.0);
-            let toast_overlay =
-                iced::widget::container(modals::view_toast(toast, toast_p, pal))
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .align_x(iced::alignment::Horizontal::Center)
-                    .align_y(iced::alignment::Vertical::Bottom)
-                    .padding(iced::Padding {
-                        top: 0.0,
-                        right: 16.0,
-                        bottom: 82.0 + 14.0 * toast_p,
-                        left: 16.0,
-                    });
-            layers.push(toast_overlay.into());
-        }
-
-        let modal_p = self.motion.modal_enter.value().clamp(0.0, 1.0);
-        let display_modal = self.modal.as_ref().or_else(|| {
-            (modal_p > 0.005)
-                .then_some(self.exiting_modal.as_ref())
-                .flatten()
-        });
+        let display_modal = self.modal.as_ref().or(self.exiting_modal.as_ref());
         if let Some(modal) = display_modal {
             let target_track_id = match modal {
                 ActiveModal::AddToPlaylist(id) => *id,
@@ -5447,6 +5664,7 @@ impl ScApp {
                     error: self.auth_error.as_deref(),
                 },
                 modals::SettingsModalView {
+                    motion: &self.motion,
                     search_query: &self.settings_search,
                     theme: self.draft_theme,
                     accent_preset: self.draft_accent_preset,
@@ -5458,6 +5676,10 @@ impl ScApp {
                     panel_opacity: self.draft_panel_opacity,
                     bg_auto_accent: self.draft_bg_auto_accent,
                     ambient_glow_intensity: self.draft_ambient_glow_intensity,
+                    fps: self.draft_fps,
+                    backend: self.draft_backend,
+                    active: self.active_render_backend,
+                    backend_source: self.backend_source,
                     snow_mode: self.draft_snow_mode,
                     visualizer_mode: self.draft_visualizer_mode,
                     eq_enabled: self.eq_enabled,
@@ -5474,6 +5696,7 @@ impl ScApp {
                     ytdlp_fallback_enabled: self.draft_ytdlp_fallback,
                     ytdlp_status: &self.ytdlp_status,
                     ytdlp_downloading: self.ytdlp_downloading,
+                    ytdlp_error: self.ytdlp_error.as_deref(),
                     ytdlp_bot_check_seen: self.ytdlp_bot_check_seen,
                     audio_device: self.draft_audio_device.as_deref(),
                     audio_devices: &self.audio_devices,
@@ -5499,8 +5722,15 @@ impl ScApp {
                     error: self.settings_error.as_deref(),
                 },
                 modals::AddToPlaylistModalView {
+                    motion: &self.motion,
                     track_id: target_track_id,
                     playlists: &self.playlists,
+                    user_id: self.user.as_ref().map(|user| user.id),
+                    pending: self
+                        .pending_edit
+                        .as_ref()
+                        .map(|edit| (edit.playlist_id, edit.remove)),
+                    failed: &self.membership_failed,
                     filter: &self.add_playlist_filter,
                     creating: self.new_playlist_open,
                     new_title: &self.new_playlist_title,
@@ -5526,8 +5756,8 @@ impl ScApp {
                     saving: self.edit_profile_saving,
                     error: self.edit_profile_error.as_deref(),
                 },
-                &self.artwork,
-                modal_p,
+                artwork,
+                self.motion.modal_enter,
                 self.modal.is_some(),
                 pal,
             ));
@@ -5560,6 +5790,83 @@ impl ScApp {
             layers.push(effects::snow_overlay(&self.snow));
         }
 
+        if let Some(ref toast) = self.toast {
+            let toast_p = self.motion.toast_enter.value().clamp(0.0, 1.0);
+            let toast_overlay = iced::widget::container(modals::view_toast(toast, toast_p, pal))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_x(iced::alignment::Horizontal::Center)
+                .align_y(iced::alignment::Vertical::Bottom)
+                .padding(iced::Padding {
+                    top: 0.0,
+                    right: 16.0,
+                    bottom: 82.0 + 14.0 * toast_p,
+                    left: 16.0,
+                });
+            layers.push(canvas_widgets::passive_when(
+                toast_overlay.into(),
+                self.motion.toast_enter.target() == 0.0,
+            ));
+        }
+
+        iced::widget::Stack::with_children(layers)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    }
+
+    // Keep the shell at the same stack index across wallpaper/glow changes.
+    // Moving it would discard scroll state and keyboard focus.
+    fn backdrop(&self, pal: AppPalette, min_dim: f32) -> Element<'_, Message> {
+        let mut layers: Vec<Element<'_, Message>> = Vec::with_capacity(6);
+        if pal.has_backdrop {
+            // Solid base layer behind wallpaper/scrim/glow so transparent areas stay theme-pure.
+            layers.push(
+                iced::widget::container(iced::widget::space::horizontal())
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .style(move |_| theme::canvas_bg(pal))
+                    .into(),
+            );
+            if let Some(frame) = self.bg_frames.get(self.bg_frame_idx) {
+                layers.push(
+                    Image::new(frame.handle.clone())
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .content_fit(ContentFit::Cover)
+                        .filter_method(FilterMethod::Linear)
+                        .into(),
+                );
+                let dim = self.effective_bg_dim().max(min_dim);
+                if dim > 0.001 {
+                    let base = pal.canvas;
+                    layers.push(
+                        iced::widget::container(iced::widget::space::horizontal())
+                            .width(Length::Fill)
+                            .height(Length::Fill)
+                            .style(move |_| iced::widget::container::Style {
+                                background: Some(
+                                    iced::Color::from_rgba(base.r, base.g, base.b, dim).into(),
+                                ),
+                                ..Default::default()
+                            })
+                            .into(),
+                    );
+                }
+            }
+            if let Some(glow) = &self.previous_canvas_glow {
+                layers.push(canvas_widgets::canvas_ambient_glow_layer(
+                    glow,
+                    1.0 - self.motion.canvas_glow.value(),
+                ));
+            }
+            if let Some(glow) = &self.canvas_glow_handle {
+                layers.push(canvas_widgets::canvas_ambient_glow_layer(
+                    glow,
+                    self.motion.canvas_glow.value(),
+                ));
+            }
+        }
         iced::widget::Stack::with_children(layers)
             .width(Length::Fill)
             .height(Length::Fill)
@@ -5567,7 +5874,9 @@ impl ScApp {
     }
 
     fn snow_enabled_and_visible(&self) -> bool {
-        !self.mini_player_mode
+        self.rate() != AnimationFps::Off && self.modal.is_none()
+            && self.exiting_modal.is_none()
+            && !self.mini_player_mode
             && self.mini_bounds_anim.is_none()
             && !self.motion.mini_transition.is_active()
             && self.snow.is_active()
@@ -5732,14 +6041,25 @@ impl ScApp {
     fn active_palette(&self) -> AppPalette {
         let (s, e) = self.motion.current_accent_rgb();
         let has_custom_bg = !self.bg_frames.is_empty();
-        let has_backdrop = has_custom_bg || self.canvas_glow_handle.is_some();
-        AppPalette::for_mode_and_options(
-            self.effective_theme_mode(),
-            AccentGradient::from_rgb_pair(s, e),
-            self.effective_panel_opacity(),
-            has_custom_bg,
-            has_backdrop,
-        )
+        let has_backdrop =
+            has_custom_bg || self.canvas_glow_handle.is_some() || self.previous_canvas_glow.is_some();
+        let palette = |mode| {
+            AppPalette::for_mode_and_options(
+                mode,
+                AccentGradient::from_rgb_pair(s, e),
+                self.effective_panel_opacity(),
+                has_custom_bg,
+                has_backdrop,
+            )
+        };
+        let mix = self.motion.dark_mix.value();
+        if mix <= 0.0 {
+            return palette(ThemeMode::DarkGray);
+        }
+        if mix >= 1.0 {
+            return palette(ThemeMode::Amoled);
+        }
+        palette(ThemeMode::DarkGray).interpolate(palette(ThemeMode::Amoled), mix)
     }
 
     fn sync_accent_and_icons(&mut self, animate: bool) {
@@ -5762,6 +6082,17 @@ impl ScApp {
 
     fn rebuild_canvas_glow_texture(&mut self) {
         let intensity = self.effective_ambient_glow_intensity();
+        if intensity <= 0.001 && self.canvas_glow_handle.is_none() {
+            return;
+        }
+        self.previous_canvas_glow = self.canvas_glow_handle.take();
+        self.motion.canvas_glow.restart_eased(
+            0.0,
+            1.0,
+            ACCENT_TRANSITION_DURATION,
+            Easing::InOutSine,
+            Instant::now(),
+        );
         if intensity <= 0.001 {
             self.canvas_glow_handle = None;
         } else {
@@ -5827,6 +6158,14 @@ impl ScApp {
 
     fn rebuild_glow_texture(&mut self) {
         let peak = AppPalette::for_mode(self.effective_theme_mode()).glow_alpha;
+        self.previous_glow = Some(self.glow_handle.clone());
+        self.motion.hero_glow.restart_eased(
+            0.0,
+            1.0,
+            ACCENT_TRANSITION_DURATION,
+            Easing::InOutSine,
+            Instant::now(),
+        );
         self.glow_handle = canvas_widgets::build_ambient_glow_texture(self.ambient_color, peak);
     }
 
@@ -5908,13 +6247,30 @@ impl ScApp {
         Task::batch(tasks)
     }
 
+    fn probe_ytdlp_task(&mut self) -> Task<Message> {
+        if self.ytdlp_downloading {
+            return Task::none();
+        }
+        self.ytdlp_probe_seq = self.ytdlp_probe_seq.wrapping_add(1);
+        let seq = self.ytdlp_probe_seq;
+        Task::perform(
+            async {
+                tokio::task::spawn_blocking(probe_ytdlp)
+                    .await
+                    .unwrap_or(YtdlpStatus {
+                        available: false,
+                        path: None,
+                        version: None,
+                        source: None,
+                    })
+            },
+            move |status| Message::YtdlpProbed { seq, status },
+        )
+    }
+
     fn open_settings_modal(&mut self, open_advanced: bool) -> Task<Message> {
-        let now = Instant::now();
         self.account_menu_open = false;
-        self.motion.set_account_menu_open(false, now);
         self.eq_popover_open = false;
-        self.motion.set_eq_popover_open(false, now);
-        self.exiting_modal = None;
         self.settings_search.clear();
         if let Ok(s) = self.settings.read() {
             self.draft_theme = s.theme;
@@ -5925,6 +6281,8 @@ impl ScApp {
             self.draft_panel_opacity = s.panel_opacity;
             self.draft_bg_auto_accent = s.bg_auto_accent;
             self.draft_ambient_glow_intensity = s.ambient_glow_intensity;
+            self.draft_fps = s.animation_fps;
+            self.draft_backend = s.render_backend;
             self.draft_snow_mode = s.snow_mode;
             self.draft_visualizer_mode = s.visualizer_mode;
             self.draft_global_hotkeys = s.global_hotkeys_enabled;
@@ -5955,22 +6313,9 @@ impl ScApp {
         self.proxy_test_result = None;
         self.cache_usage = None;
         self.modal = Some(ActiveModal::Settings);
-        self.motion.start_modal_enter(Instant::now());
         let cache = Arc::clone(&self.media_cache);
         Task::batch([
-            Task::perform(
-                async move {
-                    tokio::task::spawn_blocking(probe_ytdlp)
-                        .await
-                        .unwrap_or(YtdlpStatus {
-                            available: false,
-                            path: None,
-                            version: None,
-                            source: None,
-                        })
-                },
-                Message::YtdlpProbed,
-            ),
+            self.probe_ytdlp_task(),
             Task::perform(
                 async move { cache.calculate_usage().await },
                 Message::CacheUsageLoaded,
@@ -6094,12 +6439,190 @@ impl ScApp {
         )
     }
 
+    fn load_playlist_memberships(&mut self) -> Task<Message> {
+        if !matches!(self.modal, Some(ActiveModal::AddToPlaylist(_))) {
+            return Task::none();
+        }
+        let Some(token) = self.current_token() else {
+            return Task::none();
+        };
+        self.membership_seq = self.membership_seq.wrapping_add(1);
+        let seq = self.membership_seq;
+        self.membership_failed.clear();
+        let user = self.user.as_ref().map(|u| u.id);
+        let ids: Vec<_> = self
+            .playlists
+            .iter()
+            .filter(|pl| !pl.track_ids_complete)
+            .filter_map(|pl| pl.editable_id(user))
+            .collect();
+        let client = self.sc_client.clone();
+        let requests = stream::iter(ids)
+            .map(move |playlist_id| {
+                let client = client.clone();
+                let token = token.clone();
+                async move {
+                    let result = client
+                        .playlist_track_ids(playlist_id, &token)
+                        .await
+                        .map_err(|e| redact_credentials_in_text(&e.to_string()));
+                    Message::PlaylistMembershipLoaded {
+                        seq,
+                        playlist_id,
+                        result,
+                    }
+                }
+            })
+            .buffer_unordered(3);
+        let (task, handle) = Task::run(requests, std::convert::identity).abortable();
+        self.membership_task = Some(handle.abort_on_drop());
+        task
+    }
+
+    fn edit_playlist(&mut self, playlist_id: i64, track_id: u64, index: Option<usize>) -> Task<Message> {
+        if self.pending_edit.is_some() || self.add_playlist_busy {
+            return Task::none();
+        }
+        let (Some(user), Some(token), Ok(id)) =
+            (&self.user, self.current_token(), i64::try_from(track_id))
+        else {
+            return Task::none();
+        };
+        let owns = |pl: &UiPlaylist| pl.editable_id(Some(user.id)) == Some(playlist_id);
+        let (remove, removed_row) = if let Some(i) = index {
+            let Some(pl) = self.active_playlist.as_mut().filter(|pl| owns(pl)) else {
+                return Task::none();
+            };
+            if self.active_playlist_tracks.get(i).map(|t| t.id) != Some(track_id)
+                || pl.track_ids.get(i) != Some(&track_id)
+            {
+                return Task::none();
+            }
+            self.motion.flash_count(Instant::now());
+            pl.track_count = pl.track_count.saturating_sub(1);
+            (
+                true,
+                Some((self.playlist_seq, i, self.active_playlist_tracks.remove(i))),
+            )
+        } else {
+            if self.modal != Some(ActiveModal::AddToPlaylist(track_id)) {
+                return Task::none();
+            }
+            let Some(pl) = self.playlists.iter().find(|p| owns(p) && p.track_ids_complete) else {
+                return Task::none();
+            };
+            self.add_playlist_busy = true;
+            self.add_playlist_error = None;
+            (pl.track_ids.contains(&track_id), None)
+        };
+        self.pending_edit = Some(PendingPlaylistEdit {
+            auth_epoch: self.auth_epoch,
+            playlist_id,
+            remove,
+            removed_row,
+        });
+        let client = self.sc_client.clone();
+        Task::perform(
+            async move {
+                let result = match index {
+                    Some(i) => client.remove_playlist_row(playlist_id, id, i, &token).await,
+                    None if remove => client.remove_track_from_playlist(playlist_id, id, &token).await,
+                    None => client.add_track_to_playlist(playlist_id, id, &token).await,
+                };
+                result
+                    .map(|_| ())
+                    .map_err(|e| redact_credentials_in_text(&e.to_string()))
+            },
+            Message::PlaylistEdited,
+        )
+    }
+
+    fn finish_playlist_edit(&mut self, result: Result<(), String>) -> Task<Message> {
+        let Some(edit) = self.pending_edit.take() else {
+            return Task::none();
+        };
+        self.add_playlist_busy = false;
+        if edit.auth_epoch != self.auth_epoch {
+            return Task::none();
+        }
+        let same_detail = self
+            .active_playlist
+            .as_ref()
+            .is_some_and(|p| p.numeric_id == Some(edit.playlist_id));
+        if let Err(err) = result {
+            if let Some((seq, i, track)) = edit.removed_row
+                && seq == self.playlist_seq
+                && same_detail
+                && let Some(pl) = self.active_playlist.as_mut()
+            {
+                self.active_playlist_tracks.insert(i, track);
+                pl.track_count += 1;
+                self.motion.flash_count(Instant::now());
+            }
+            return self.playlist_edit_error(err);
+        }
+
+        // Reopening the picker before the library refresh must not offer a stale toggle.
+        self.membership_task = None;
+        if let Some(pl) = self
+            .playlists
+            .iter_mut()
+            .find(|p| p.numeric_id == Some(edit.playlist_id))
+        {
+            pl.track_ids_complete = false;
+        }
+        let mut refresh = Task::none();
+        if let Some((seq, i, _)) = edit.removed_row
+            && seq == self.playlist_seq
+            && same_detail
+        {
+            if let Some(pl) = self.active_playlist.as_mut()
+                && i < pl.track_ids.len()
+            {
+                pl.track_ids.remove(i);
+            }
+        } else {
+            if matches!(self.modal, Some(ActiveModal::AddToPlaylist(_))) {
+                self.modal = None;
+            }
+            let id = edit.playlist_id.to_string();
+            if self.route == NavRoute::PlaylistDetail(id.clone()) {
+                refresh = self.fetch_playlist_task(id);
+            } else if same_detail {
+                self.active_playlist = None;
+                self.active_playlist_tracks.clear();
+            }
+        }
+        let text = if edit.remove {
+            "Removed track from playlist."
+        } else {
+            "Added track to playlist."
+        };
+        Task::batch([
+            refresh,
+            self.fetch_library_task(),
+            self.show_toast(text.into(), None, false, false),
+        ])
+    }
+
+    fn playlist_edit_error(&mut self, err: String) -> Task<Message> {
+        if is_datadome_error(&err) {
+            self.show_datadome_toast(
+                "DataDome blocked playlist edit — paste datadome cookie in Settings -> Advanced",
+            )
+        } else {
+            self.show_toast(err, None, false, true)
+        }
+    }
+
     fn fetch_library_task(&mut self) -> Task<Message> {
         let Some(profile) = self.user.clone() else {
             return Task::none();
         };
         let token = self.current_token();
         self.library_loading = true;
+        self.library_seq = self.library_seq.wrapping_add(1);
+        let seq = self.library_seq;
         self.library_error = None;
         let client = self.sc_client.clone();
         let auth_epoch = self.auth_epoch;
@@ -6121,15 +6644,27 @@ impl ScApp {
                     .unwrap_or_default();
                 Ok((likes, playlists))
             },
-            move |result| Message::LibraryLoaded { auth_epoch, result },
+            move |result| Message::LibraryLoaded {
+                seq,
+                auth_epoch,
+                result,
+            },
         )
     }
 
     fn fetch_playlist_task(&mut self, id_or_urn: String) -> Task<Message> {
         self.playlist_seq = self.playlist_seq.wrapping_add(1);
         let seq = self.playlist_seq;
-        self.active_playlist = None;
-        self.active_playlist_tracks.clear();
+        // Refresh the current detail in place after an edit. A new playlist
+        // still gets its own loading skeleton.
+        if self
+            .active_playlist
+            .as_ref()
+            .is_none_or(|pl| pl.id_or_urn != id_or_urn)
+        {
+            self.active_playlist = None;
+            self.active_playlist_tracks.clear();
+        }
         self.playlist_loading = true;
         self.playlist_error = None;
         let client = self.sc_client.clone();
@@ -6330,28 +6865,29 @@ fn load_window_icon(preset: AccentPreset) -> Option<window::Icon> {
 /// # Errors
 ///
 /// Returns an [`iced::Error`] if window creation or GPU renderer initialization fails.
-pub fn run() -> iced::Result {
+pub fn run(
+    loaded: Result<Option<AppSettings>, sc_core::ScError>,
+    active_render_backend: RenderBackend,
+    backend_source: crate::BackendSource,
+) -> iced::Result {
     let settings_path = default_settings_path();
     let mut startup_toast: Option<ToastNotice> = None;
 
-    let loaded_settings = match settings_path.as_deref() {
-        Some(path) => match AppSettings::load_from_path(path) {
-            Ok(s) => s,
-            Err(e) => {
-                startup_toast = Some(ToastNotice {
-                    message: format!(
-                        "Could not read settings.json: {}",
-                        redact_credentials_in_text(&e.to_string())
-                    ),
-                    action_url: None,
-                    is_drm: false,
-                    is_error: true,
-                    open_settings_advanced: false,
-                });
-                AppSettings::default()
-            }
-        },
-        None => AppSettings::default(),
+    let loaded_settings = match loaded {
+        Ok(s) => s.unwrap_or_default(),
+        Err(e) => {
+            startup_toast = Some(ToastNotice {
+                message: format!(
+                    "Could not read settings.json: {}",
+                    redact_credentials_in_text(&e.to_string())
+                ),
+                action_url: None,
+                is_drm: false,
+                is_error: true,
+                open_settings_advanced: false,
+            });
+            AppSettings::default()
+        }
     };
 
     let initial_icon_preset = loaded_settings.accent_preset;
@@ -6371,12 +6907,11 @@ pub fn run() -> iced::Result {
                 is_error: true,
                 open_settings_advanced: false,
             });
-            let direct_settings = Arc::new(RwLock::new(AppSettings {
-                proxy_enabled: false,
-                ..Default::default()
-            }));
-            match SoundCloudClient::new(direct_settings, settings_path.clone()) {
-                Ok(c) => c,
+            // Keep the original settings lock for cookie rotations and future proxy changes.
+            match sc_core::build_http_client(false, "") {
+                Ok(http) => {
+                    SoundCloudClient::from_client(Arc::clone(&settings_arc), settings_path.clone(), http)
+                }
                 Err(init_err) => {
                     tracing::error!(error = %init_err, "failed to initialize http client");
                     return Ok(());
@@ -6386,6 +6921,8 @@ pub fn run() -> iced::Result {
     };
 
     let boot_ctx = BootContext {
+        active_render_backend,
+        backend_source,
         settings: settings_arc,
         settings_path,
         sc_client,
@@ -6396,6 +6933,8 @@ pub fn run() -> iced::Result {
     iced::application(
         move || {
             ScApp::boot(BootContext {
+                active_render_backend: boot_ctx.active_render_backend,
+                backend_source: boot_ctx.backend_source,
                 settings: Arc::clone(&boot_ctx.settings),
                 settings_path: boot_ctx.settings_path.clone(),
                 sc_client: boot_ctx.sc_client.clone(),
@@ -6569,6 +7108,7 @@ mod tests {
                 owner_id: Some(1),
                 track_count: 10,
                 track_ids: vec![i as u64],
+                track_ids_complete: false,
                 artwork_url: Some(format!("https://i1.sndcdn.com/artworks-{i}-t500x500.jpg")),
             })
             .collect();

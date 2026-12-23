@@ -2,14 +2,14 @@
 //! cover art, title/artist, Like, Prev/Play-Pause/Next, slim waveform scrubber, and restore button.
 
 use crate::app::Message;
-use crate::artwork::ArtworkStore;
+use crate::artwork::ArtworkView;
 use crate::canvas_widgets::{
     animated_heart_icon, transport_play_disc, transport_skip_icon, WaveformScrubber,
 };
 use crate::effects::{cover_glow_ring, VisualizerState};
 use crate::icons;
 use crate::models::{format_duration, truncate_ellipsis};
-use crate::motion::{waveform_reveal_scale, MotionState};
+use crate::motion::{MotionState};
 use crate::theme::{self, AppPalette, FONT_MONO, FONT_UI_SEMIBOLD};
 use crate::views::common::artwork_box;
 use iced::widget::{button, column, container, mouse_area, row, space, stack, text, tooltip};
@@ -32,7 +32,7 @@ pub fn view<'a>(
     visual_level: f32,
     visualizer_mode: VisualizerMode,
     visualizer: &VisualizerState,
-    artwork: &'a ArtworkStore,
+    artwork: ArtworkView<'a>,
     is_liked: bool,
     motion: &MotionState,
     pal: AppPalette,
@@ -205,7 +205,7 @@ pub fn view<'a>(
     } else {
         (snapshot.position.as_secs_f32() / snapshot.duration.as_secs_f32()).clamp(0.0, 1.0)
     };
-    let reveal = waveform_reveal_scale(motion.dock_waveform_reveal.value());
+    let reveal = motion.dock_waveform_reveal.value();
     let scrubber_row = row![
         text(format_duration(snapshot.position))
             .size(9.5)
@@ -213,10 +213,15 @@ pub fn view<'a>(
             .color(pal.text_secondary),
         WaveformScrubber::new(
             waveform,
-            progress,
+            motion.visual_progress(progress),
             snapshot.duration,
             pal,
-            Message::SeekRequested,
+            |position, dragged, hovered| Message::Scrub {
+                position,
+                detail: false,
+                dragged,
+                hovered
+            },
         )
         .with_energy(visual_level, is_playing)
         .with_motion(

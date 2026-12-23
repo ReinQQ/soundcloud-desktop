@@ -3,7 +3,7 @@
 //! account control, and aligned 3-button Windows 11-style caption group.
 
 use crate::app::Message;
-use crate::artwork::ArtworkStore;
+use crate::artwork::ArtworkView;
 use crate::icons;
 use crate::models::UserProfile;
 use crate::theme::{
@@ -28,10 +28,10 @@ pub fn view<'a>(
     proxy_enabled: bool,
     proxy_url: &'a str,
     discord_enabled: bool,
-    discord_status: &'a str,
+    discord_status: &str,
     available_update: Option<&'a UpdateInfo>,
     user: Option<&'a UserProfile>,
-    artwork: &'a ArtworkStore,
+    artwork: ArtworkView<'a>,
     pal: AppPalette,
 ) -> Element<'a, Message> {
     let brand = mouse_area(
@@ -221,9 +221,9 @@ pub fn view<'a>(
             let avatar: Element<'a, Message> = match profile
                 .avatar_url
                 .as_deref()
-                .and_then(|u| artwork.peek(u))
+                .and_then(|u| artwork.image(u, pal.text_primary.a))
             {
-                Some(handle) => iced::widget::image::Image::new(handle)
+                Some(handle) => handle
                     .width(Length::Fixed(26.0))
                     .height(Length::Fixed(26.0))
                     .content_fit(ContentFit::Cover)

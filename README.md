@@ -1,4 +1,4 @@
-# SoundCloud Desktop (`v0.3.2`)
+# SoundCloud Desktop (`v0.3.3`)
 
 Pure native Rust desktop client for SoundCloud built with `iced 0.14.0` (`wgpu`), `symphonia`, `cpal`, and `reqwest` — **zero WebView2** and **zero Node.js runtime**.
 
@@ -8,8 +8,10 @@ Pure native Rust desktop client for SoundCloud built with `iced 0.14.0` (`wgpu`)
 - **`crates/sc-audio`**: Low-latency pure-Rust audio engine using `symphonia` (`mp3`, `aac`, `isomp4`, `opt-simd`), `cpal`, and lock-free `ringbuf`. Supports Progressive MP3, HLS MP3, and HLS fMP4/AAC with bounded `.m3u8` parsing, lookahead prefetch, accurate seeking, expired signed-URL recovery, `AltBufferedSource` instant in-memory seeking for `ALT` tracks, and zero-CPU pause gating.
 - **`crates/sc-ui`**: Frameless native desktop GUI (`soundcloud-desktop.exe`) using `iced 0.14.0` (`wgpu` default, optional `renderer-tiny-skia`), embedded `Unbounded` + `JetBrains Mono` fonts, tiered LRU artwork caching (`96` / `256` / `500` px), GPU `canvas` waveform scrubber with comment pins, ambient cover glow, native Windows 11 DWM rounded corners & themed border, Windows SMTC (`souvlaki`), and system tray (`tray-icon`).
 
-## Features (`v0.3.2`)
+## Features (`v0.3.3`)
 
+- **Single instance on Windows** — Launching the app again restores the existing window, including from the tray.
+- **Playlist editing** — Use the track’s plus button to toggle membership in your own playlists. Unchecking removes all copies. The trash button in an owned playlist removes only the selected row.
 - **Themes, Gradient Palettes & Custom Backgrounds:** True `#000000` **`AMOLED`** and **`Dark Gray`** base surfaces with unified 2-color **`AccentGradient`** themes (**SoundCloud Media Kit** palettes, Coral-Red default, and **`Adaptive Cover Glow`** extracted from track artwork), dynamic header logo + Windows taskbar/window/tray icons matching the active gradient, custom `PNG`/`JPG`/`WebP` and animated `GIF`/`WebP` backgrounds (bounded memory/frame caps, one-shot blur, dim scrim, panel opacity, and optional ambient glow), and a passthrough 6-pointed crystalline **Snow** overlay defaulting to **`Light`**.
 - **Motion & Mini-Player:** Smooth eased route, modal, drawer, popover, toggle, and card-hover transitions plus a compact always-on-top **`Mini-Player`** (`Ctrl+M`, smooth animated window bounds with work-area clamping and full restoration) — all keeping strict **0 Hz / ~0% idle CPU** when paused, settled, minimized, or hidden in tray.
 - **Playback, Equalizer, Visualizer & Queue:** Progressive MP3, HLS MP3, and HLS fMP4/AAC playback, lock-free post-DSP **5-band biquad EQ** popover (`E` in the player dock) with presets & **Volume Normalization**, live PCM audio visualizer (`Minimal Bars` / `Player Glow`), shuffle/repeat, output device selection (`cpal`), interactive waveform scrubber, and upgraded **Queue & History** drawer (`Up Next` reordering, `History`, and **Save Queue as Playlist**).
@@ -36,7 +38,7 @@ If likes, comments, or playlist edits return `HTTP 403 DataDome` (common on data
 
 SoundCloud Go+ / Widevine DRM-encrypted tracks (`SAMPLE-AES` / `ctr-encrypted-hls` / `cbc-encrypted-hls`) cannot be decrypted natively. By default, they are skipped cleanly with a `DRM` badge and one-click **Open in browser**.
 
-For confirmed `WidevineDrm` tracks only (never `RegionBlocked` or `Go+`), Windows builds include an opt-in audio-only fallback powered by official [`yt-dlp`](https://github.com/yt-dlp/yt-dlp) (Unlicense). Release archives bundle SHA-256-verified `yt-dlp.exe` alongside `soundcloud-desktop.exe` (never committed to git), and you can toggle, download, or update it anytime inside **Settings → PLAYBACK** (verified via official GitHub `SHA2-256SUMS` before atomic install). When active, playback routes through your configured proxy, shows a muted **`ALT`** badge, and caches the track in memory for instant seeking.
+For confirmed `WidevineDrm` tracks only (never `RegionBlocked` or `Go+`), Windows builds include an opt-in audio-only fallback powered by official [`yt-dlp`](https://github.com/yt-dlp/yt-dlp) (Unlicense). Release archives bundle SHA-256-verified `yt-dlp.exe` alongside `soundcloud-desktop.exe` (never committed to git), and you can toggle, download, or update it anytime inside **Settings → PLAYBACK** (verified via official GitHub `SHA2-256SUMS` before atomic install). The installer and update checker try GitHub directly before falling back to the active proxy. An in-app install takes priority over the bundled copy. When active, playback routes through your configured proxy, shows a muted **`ALT`** badge, and caches the track in memory for instant seeking.
 
 ## Build & Verify
 
@@ -51,7 +53,7 @@ cargo build --release -p sc-ui --locked
 
 Output binary: `target/release/soundcloud-desktop.exe`.
 
-Tagging `v*` (e.g. `v0.3.2`) triggers [`.github/workflows/release.yml`](.github/workflows/release.yml) to lint, test, build the Windows x64 binary, fetch and SHA-256-verify official `yt-dlp.exe`, package the portable `.zip` archive, generate `SHA256SUMS.txt`, and publish the GitHub Release.
+Tagging `v*` (e.g. `v0.3.3`) triggers [`.github/workflows/release.yml`](.github/workflows/release.yml) to lint, test, build the Windows x64 binary, fetch and SHA-256-verify official `yt-dlp.exe`, package the portable `.zip` archive, generate `SHA256SUMS.txt`, and publish the GitHub Release.
 
 ## License
 

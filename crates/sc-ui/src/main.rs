@@ -192,15 +192,116 @@ fn init_logging() {
         .try_init();
 }
 
-fn main() -> iced::Result {
+use sc_core::RenderBackend;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BackendSource {
+    Saved,
+    Fallback,
+    Environment,
+    OtherEnvironment,
+}
+
+static RESTART: AtomicBool = AtomicBool::new(false);
+
+#[cfg(any(test, all(windows, feature = "renderer-wgpu")))]
+fn resolve_backend(
+    saved: RenderBackend,
+    caller: Option<&str>,
+    probe: impl FnOnce() -> bool,
+) -> RenderBackend {
+    if let Some(value) = caller {
+        return match value.trim().to_ascii_lowercase().as_str() {
+            "dx12" => RenderBackend::Dx12,
+            "vulkan" => RenderBackend::Vulkan,
+            _ => saved,
+        };
+    }
+    if saved == RenderBackend::Vulkan && !probe() {
+        tracing::warn!("No usable Vulkan adapter found, falling back to DX12");
+        RenderBackend::Dx12
+    } else {
+        saved
+    }
+}
+
+fn configure_backend(saved: RenderBackend, caller: Option<&str>) -> RenderBackend {
+    #[cfg(all(windows, feature = "renderer-wgpu"))]
+    {
+        let active = resolve_backend(saved, caller, || {
+            std::panic::catch_unwind(|| {
+                let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+                    backends: wgpu::Backends::VULKAN,
+                    ..Default::default()
+                });
+                !instance.enumerate_adapters(wgpu::Backends::VULKAN).is_empty()
+            })
+            .unwrap_or(false)
+        });
+        if caller.is_none() {
+            native::set_renderer(active);
+        }
+        active
+    }
+    #[cfg(not(all(windows, feature = "renderer-wgpu")))]
+    {
+        let _ = caller;
+        saved
+    }
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(windows)]
+    let Some(_instance) = native::claim_instance()? else {
+        return Ok(());
+    };
     init_logging();
     tracing::info!("starting native SoundCloud desktop client");
-    app::run()
+    let caller = std::env::var_os("WGPU_BACKEND");
+    let settings = sc_core::default_settings_path()
+        .map(|path| sc_core::AppSettings::load_from_path(&path))
+        .transpose();
+    let saved = settings
+        .as_ref()
+        .ok()
+        .and_then(Option::as_ref)
+        .map(|s| s.render_backend)
+        .unwrap_or_default();
+    let active = configure_backend(saved, caller.as_ref().map(|s| s.to_str().unwrap_or("")));
+    let source = match &caller {
+        Some(value) => match value.to_string_lossy().trim().to_ascii_lowercase().as_str() {
+            "dx12" | "vulkan" => BackendSource::Environment,
+            _ => BackendSource::OtherEnvironment,
+        },
+        None if active != saved => BackendSource::Fallback,
+        None => BackendSource::Saved,
+    };
+    app::run(settings, active, source)?;
+    if RESTART.load(Ordering::Acquire) {
+        #[cfg(windows)]
+        drop(_instance);
+        let mut child = std::process::Command::new(std::env::current_exe()?);
+        if caller.is_none() {
+            child.env_remove("WGPU_BACKEND");
+        }
+        child.spawn()?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn renderer_precedence() {
+        use RenderBackend::*;
+        assert_eq!(resolve_backend(Vulkan, None, || false), Dx12);
+        assert_eq!(resolve_backend(Vulkan, None, || true), Vulkan);
+        assert_eq!(resolve_backend(Dx12, Some("VULKAN"), || false), Vulkan);
+        assert_eq!(resolve_backend(Vulkan, Some("dx12"), || true), Dx12);
+    }
 
     #[test]
     fn sanitize_log_text_redacts_proxy_creds_queries_and_tokens() {

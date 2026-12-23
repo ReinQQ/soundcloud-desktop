@@ -104,6 +104,96 @@ impl AccentPreset {
     }
 }
 
+/// Animation refresh cap. Off leaves playback events independent of UI motion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum AnimationFps {
+    /// Off mode.
+    #[serde(rename = "off")]
+    Off,
+    /// 30 mode.
+    #[serde(rename = "30")]
+    Fps30,
+    /// 60 mode.
+    #[default]
+    #[serde(rename = "60")]
+    Fps60,
+    /// 120 mode.
+    #[serde(rename = "120")]
+    Fps120,
+    /// 144 mode.
+    #[serde(rename = "144")]
+    Fps144,
+    /// 240 mode.
+    #[serde(rename = "240")]
+    Fps240,
+}
+
+impl AnimationFps {
+    /// Available choices in display order.
+    pub const ALL: [Self; 6] = [
+        Self::Off,
+        Self::Fps30,
+        Self::Fps60,
+        Self::Fps120,
+        Self::Fps144,
+        Self::Fps240,
+    ];
+
+    /// Maximum number of updates per second.
+    pub const fn target_fps(self) -> Option<u32> {
+        match self {
+            Self::Off => None,
+            Self::Fps30 => Some(30),
+            Self::Fps60 => Some(60),
+            Self::Fps120 => Some(120),
+            Self::Fps144 => Some(144),
+            Self::Fps240 => Some(240),
+        }
+    }
+
+    /// Compact settings label.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Fps30 => "30",
+            Self::Fps60 => "60",
+            Self::Fps120 => "120",
+            Self::Fps144 => "144",
+            Self::Fps240 => "240",
+        }
+    }
+}
+
+/// Graphics API used when starting the native client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum RenderBackend {
+    /// Vulkan graphics.
+    #[default]
+    #[serde(rename = "vulkan")]
+    Vulkan,
+    /// Direct3D 12 graphics.
+    #[serde(rename = "dx12")]
+    Dx12,
+}
+
+impl RenderBackend {
+    /// WGPU_BACKEND selection.
+    pub const fn as_wgpu_env(self) -> &'static str {
+        match self {
+            Self::Vulkan => "vulkan",
+            Self::Dx12 => "dx12",
+        }
+    }
+
+    /// Display name.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Vulkan => "Vulkan",
+            Self::Dx12 => "DX12",
+        }
+    }
+}
+
 /// Falling snow overlay density preset.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
@@ -257,6 +347,12 @@ pub struct AppSettings {
     /// Falling snow overlay mode (`off`, `light`, `heavy`).
     #[serde(default)]
     pub snow_mode: SnowMode,
+    /// Preferred UI refresh cap.
+    #[serde(default)]
+    pub animation_fps: AnimationFps,
+    /// Preferred graphics API.
+    #[serde(default)]
+    pub render_backend: RenderBackend,
     /// Live PCM audio visualizer mode (`off`, `player_glow`, `minimal_bars`).
     #[serde(default)]
     pub visualizer_mode: VisualizerMode,
@@ -312,6 +408,8 @@ impl Default for AppSettings {
             bg_auto_accent: false,
             ambient_glow_intensity: default_ambient_glow_intensity(),
             snow_mode: SnowMode::Light,
+            animation_fps: AnimationFps::Fps60,
+            render_backend: RenderBackend::Vulkan,
             visualizer_mode: VisualizerMode::MinimalBars,
             eq_enabled: false,
             eq_preset: EqPreset::Flat,
@@ -835,6 +933,27 @@ mod tests {
     }
 
     #[test]
+    fn motion_preferences_migrate_and_roundtrip() -> Result<(), serde_json::Error> {
+        let legacy: AppSettings = serde_json::from_str(r#"{"snow_mode":"off"}"#)?;
+        assert_eq!(legacy.snow_mode, SnowMode::Off);
+        for settings in [legacy, AppSettings::default()] {
+            assert_eq!(settings.animation_fps, AnimationFps::Fps60);
+            assert_eq!(settings.render_backend, RenderBackend::Vulkan);
+        }
+        for fps in AnimationFps::ALL {
+            let value = serde_json::to_value(fps)?;
+            assert_eq!(value, fps.label().to_lowercase());
+            assert_eq!(serde_json::from_value::<AnimationFps>(value)?, fps);
+        }
+        for api in [RenderBackend::Vulkan, RenderBackend::Dx12] {
+            let value = serde_json::to_value(api)?;
+            assert_eq!(value, api.as_wgpu_env());
+            assert_eq!(serde_json::from_value::<RenderBackend>(value)?, api);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn default_settings_values() {
         let s = AppSettings::default();
         assert!(!s.proxy_enabled);
@@ -1050,7 +1169,11 @@ mod tests {
             datadome_cookie: None,
             ..Default::default()
         };
+        incoming.animation_fps = AnimationFps::Fps144;
+        incoming.render_backend = RenderBackend::Dx12;
         preserve_server_managed_fields(&mut incoming, &current);
+        assert_eq!(incoming.animation_fps, AnimationFps::Fps144);
+        assert_eq!(incoming.render_backend, RenderBackend::Dx12);
         assert!(incoming.proxy_enabled);
         assert_eq!(incoming.oauth_token.as_deref(), Some("2-persisted"));
         assert_eq!(incoming.cached_client_id.as_deref(), Some("cached_id"));

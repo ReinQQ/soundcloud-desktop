@@ -210,7 +210,7 @@ impl AccentGradient {
     #[must_use]
     pub fn soft_wash(self, alpha: f32) -> Color {
         let c = self.solid();
-        Color::from_rgba(c.r, c.g, c.b, alpha.clamp(0.0, 1.0))
+        c.scale_alpha(alpha.clamp(0.0, 1.0))
     }
 
     /// Contrast-safe vibrant accent ink suitable for active titles and labels on AMOLED / Dark Gray.
@@ -274,8 +274,14 @@ impl AccentGradient {
     pub fn linear_diagonal_hover(self) -> Gradient {
         Gradient::Linear(
             gradient::Linear::new(Radians(std::f32::consts::FRAC_PI_4 * 3.0))
-                .add_stop(0.0, lerp_color(self.start, Color::WHITE, 0.12))
-                .add_stop(1.0, lerp_color(self.end, Color::WHITE, 0.12)),
+                .add_stop(
+                    0.0,
+                    lerp_color(self.start, Color::WHITE.scale_alpha(self.start.a), 0.12),
+                )
+                .add_stop(
+                    1.0,
+                    lerp_color(self.end, Color::WHITE.scale_alpha(self.end.a), 0.12),
+                ),
         )
     }
 
@@ -284,8 +290,8 @@ impl AccentGradient {
     pub fn linear_diagonal_disabled(self) -> Gradient {
         Gradient::Linear(
             gradient::Linear::new(Radians(std::f32::consts::FRAC_PI_4 * 3.0))
-                .add_stop(0.0, Color::from_rgba(self.start.r, self.start.g, self.start.b, 0.42))
-                .add_stop(1.0, Color::from_rgba(self.end.r, self.end.g, self.end.b, 0.42)),
+                .add_stop(0.0, self.start.scale_alpha(0.42))
+                .add_stop(1.0, self.end.scale_alpha(0.42)),
         )
     }
 }
@@ -489,6 +495,54 @@ impl AppPalette {
         pal
     }
 
+    /// Interpolate the complete tonal palette without changing the layout.
+    pub fn interpolate(mut self, to: Self, amount: f32) -> Self {
+        self.map_colors(to, |a, b| lerp_color(a, b, amount));
+        self.glow_alpha = crate::motion::lerp(self.glow_alpha, to.glow_alpha, amount);
+        self.scrim_alpha = crate::motion::lerp(self.scrim_alpha, to.scrim_alpha, amount);
+        self
+    }
+
+    /// Iced exposes opacity per primitive. Fade text, surfaces, borders and icons together.
+    pub fn faded(mut self, alpha: f32) -> Self {
+        if alpha < 1.0 {
+            self.map_colors(self, |color, _| color.scale_alpha(alpha));
+        }
+        self
+    }
+
+    fn map_colors(&mut self, to: Self, map: impl Fn(Color, Color) -> Color) {
+        self.canvas = map(self.canvas, to.canvas);
+        self.panel = map(self.panel, to.panel);
+        self.surface = map(self.surface, to.surface);
+        self.surface_hover = map(self.surface_hover, to.surface_hover);
+        self.modal_bg = map(self.modal_bg, to.modal_bg);
+        self.drawer_bg = map(self.drawer_bg, to.drawer_bg);
+        self.toast_bg = map(self.toast_bg, to.toast_bg);
+        self.modal_border = map(self.modal_border, to.modal_border);
+        self.input_bg = map(self.input_bg, to.input_bg);
+        self.menu_bg = map(self.menu_bg, to.menu_bg);
+        self.control_bg = map(self.control_bg, to.control_bg);
+        self.control_hover = map(self.control_hover, to.control_hover);
+        self.secondary_hover = map(self.secondary_hover, to.secondary_hover);
+        self.switch_off = map(self.switch_off, to.switch_off);
+        self.switch_off_hover = map(self.switch_off_hover, to.switch_off_hover);
+        self.border = map(self.border, to.border);
+        self.border_strong = map(self.border_strong, to.border_strong);
+        self.text_primary = map(self.text_primary, to.text_primary);
+        self.text_secondary = map(self.text_secondary, to.text_secondary);
+        self.text_muted = map(self.text_muted, to.text_muted);
+        self.accent = map(self.accent, to.accent);
+        self.accent_text = map(self.accent_text, to.accent_text);
+        self.on_accent = map(self.on_accent, to.on_accent);
+        self.accent_soft = map(self.accent_soft, to.accent_soft);
+        self.segment_track = map(self.segment_track, to.segment_track);
+        self.segment_active = map(self.segment_active, to.segment_active);
+        self.tooltip_bg = map(self.tooltip_bg, to.tooltip_bg);
+        self.accent_gradient.start = map(self.accent_gradient.start, to.accent_gradient.start);
+        self.accent_gradient.end = map(self.accent_gradient.end, to.accent_gradient.end);
+    }
+
     /// Builds an [`iced::Theme`] backed by this palette.
     #[must_use]
     pub fn to_iced_theme(self, mode: ThemeMode) -> Theme {
@@ -551,7 +605,7 @@ pub fn toast_surface(pal: AppPalette) -> container::Style {
             radius: 8.0.into(),
         },
         shadow: Shadow {
-            color: Color::from_rgba(0.0, 0.0, 0.0, 0.45),
+            color: Color::from_rgba(0.0, 0.0, 0.0, 0.45 * pal.text_primary.a),
             offset: Vector::new(0.0, 6.0),
             blur_radius: 16.0,
         },
@@ -612,7 +666,7 @@ pub fn modal_card(pal: AppPalette) -> container::Style {
             radius: 14.0.into(),
         },
         shadow: Shadow {
-            color: Color::from_rgba(0.0, 0.0, 0.0, 0.60),
+            color: Color::from_rgba(0.0, 0.0, 0.0, 0.60 * pal.text_primary.a),
             offset: Vector::new(0.0, 14.0),
             blur_radius: 36.0,
         },
@@ -727,10 +781,10 @@ pub fn pick_menu_style(pal: AppPalette) -> impl Fn(&Theme) -> menu::Style {
             radius: 8.0.into(),
         },
         text_color: pal.text_primary,
-        selected_text_color: Color::WHITE,
+        selected_text_color: Color::WHITE.scale_alpha(pal.text_primary.a),
         selected_background: Background::Color(pal.segment_active),
         shadow: Shadow {
-            color: Color::from_rgba(0.0, 0.0, 0.0, 0.55),
+            color: Color::from_rgba(0.0, 0.0, 0.0, 0.55 * pal.text_primary.a),
             offset: Vector::new(0.0, 8.0),
             blur_radius: 24.0,
         },
@@ -882,7 +936,12 @@ pub fn transparent_tab_button(
     move |_theme, status| {
         let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
         let bg = if !active && hovered {
-            Some(Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.04)))
+            Some(Background::Color(Color::from_rgba(
+                1.0,
+                1.0,
+                1.0,
+                0.04 * pal.text_primary.a,
+            )))
         } else {
             None
         };
@@ -910,7 +969,12 @@ pub fn transparent_segment_button(
     move |_theme, status| {
         let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
         let bg = if !active && hovered {
-            Some(Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.04)))
+            Some(Background::Color(Color::from_rgba(
+                1.0,
+                1.0,
+                1.0,
+                0.04 * pal.text_primary.a,
+            )))
         } else {
             None
         };
@@ -934,7 +998,12 @@ pub fn transparent_segment_button(
 pub fn track_row_button(pal: AppPalette, playing: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_theme, status| {
         let bg = if playing {
-            Some(Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.055)))
+            Some(Background::Color(Color::from_rgba(
+                1.0,
+                1.0,
+                1.0,
+                0.055 * pal.text_primary.a,
+            )))
         } else if matches!(status, button::Status::Hovered | button::Status::Pressed) {
             Some(Background::Color(pal.surface_hover))
         } else {
@@ -1018,7 +1087,9 @@ pub fn search_input_style(pal: AppPalette) -> impl Fn(&Theme, text_input::Status
 pub fn field_input_style(pal: AppPalette) -> impl Fn(&Theme, text_input::Status) -> text_input::Style {
     move |_theme, status| {
         let border_color = match status {
-            text_input::Status::Focused { .. } => Color::from_rgba(1.0, 1.0, 1.0, 0.24),
+            text_input::Status::Focused { .. } => {
+                Color::from_rgba(1.0, 1.0, 1.0, 0.24 * pal.text_primary.a)
+            }
             text_input::Status::Hovered => pal.border_strong,
             _ => pal.modal_border,
         };
@@ -1049,7 +1120,7 @@ pub fn volume_slider_style(pal: AppPalette) -> impl Fn(&Theme, slider::Status) -
                     } else {
                         Background::Color(pal.text_primary)
                     },
-                    Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.14)),
+                    Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.14 * pal.text_primary.a)),
                 ),
                 width: 4.0,
                 border: Border {
@@ -1061,7 +1132,7 @@ pub fn volume_slider_style(pal: AppPalette) -> impl Fn(&Theme, slider::Status) -
                 shape: slider::HandleShape::Circle {
                     radius: 5.0,
                 },
-                background: Background::Color(Color::WHITE),
+                background: Background::Color(Color::WHITE.scale_alpha(pal.text_primary.a)),
                 border_width: 0.0,
                 border_color: Color::TRANSPARENT,
             },
@@ -1082,7 +1153,7 @@ pub fn subtle_scrollable(pal: AppPalette) -> impl Fn(&Theme, scrollable::Status)
             background: None,
             border: Border::default(),
             scroller: scrollable::Scroller {
-                background: Background::Color(scroller_color),
+                background: Background::Color(scroller_color.scale_alpha(pal.text_primary.a)),
                 border: Border {
                     radius: 4.0.into(),
                     ..Default::default()
@@ -1121,7 +1192,7 @@ pub fn modal_scrollable(pal: AppPalette) -> impl Fn(&Theme, scrollable::Status) 
             background: None,
             border: Border::default(),
             scroller: scrollable::Scroller {
-                background: Background::Color(scroller_color),
+                background: Background::Color(scroller_color.scale_alpha(pal.text_primary.a)),
                 border: Border {
                     radius: 3.0.into(),
                     ..Default::default()

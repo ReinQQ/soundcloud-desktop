@@ -8,6 +8,181 @@ use std::sync::OnceLock;
 use std::time::Duration;
 use tokio::sync::broadcast;
 
+/// Select the renderer before iced starts. Windows synchronizes environment writes.
+#[cfg(all(windows, feature = "renderer-wgpu"))]
+pub fn set_renderer(backend: sc_core::RenderBackend) {
+    // SAFETY: Windows supports concurrent environment access. This is called
+    // once at startup, before the application starts its workers.
+    #[allow(unsafe_code)]
+    unsafe {
+        std::env::set_var("WGPU_BACKEND", backend.as_wgpu_env())
+    }
+}
+
+#[cfg(windows)]
+pub use instance::claim_instance;
+
+#[cfg(windows)]
+mod instance {
+    use super::{Duration, NativeEvent, emit_native_event};
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    use std::io::{self, Write};
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use std::time::Instant;
+    use tokio::io::AsyncReadExt;
+    use tokio::net::windows::named_pipe::ServerOptions;
+    use windows_sys::Win32::{
+        Foundation::{ERROR_ALREADY_EXISTS, GetLastError},
+        Storage::FileSystem::SECURITY_IDENTIFICATION,
+        System::{
+            Pipes::GetNamedPipeServerProcessId, RemoteDesktop::ProcessIdToSessionId,
+            Threading::CreateMutexW,
+        },
+        UI::WindowsAndMessaging::AllowSetForegroundWindow,
+    };
+
+    const WAKE_TIMEOUT: Duration = Duration::from_millis(750);
+
+    // Named pipes span sessions, unlike Local\ mutexes. Include the user's profile
+    // and Windows session so a second login can't wake the wrong desktop.
+    fn pipe_name() -> io::Result<String> {
+        let mut session = 0;
+        // SAFETY: session points to writable storage for a DWORD.
+        #[allow(unsafe_code)]
+        if unsafe { ProcessIdToSessionId(std::process::id(), &mut session) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let profile = sc_core::default_local_data_dir()
+            .ok_or_else(|| io::Error::other("missing user profile directory"))?;
+        let mut user = DefaultHasher::new();
+        profile.hash(&mut user);
+        Ok(format!(
+            r"\\.\pipe\com.soundcloud.desktop.{session}.{:x}",
+            user.finish()
+        ))
+    }
+
+    /// Returns the primary lifetime guard, or wakes the primary and returns None.
+    pub fn claim_instance() -> io::Result<Option<OwnedHandle>> {
+        let guard = try_mutex(r"Local\com.soundcloud.desktop.single_instance")?;
+        if guard.is_none() {
+            // Bound even a stalled synchronous pipe operation during shutdown.
+            let (done, finished) = std::sync::mpsc::channel();
+            if std::thread::Builder::new()
+                .spawn(move || {
+                    if let Ok(name) = pipe_name() {
+                        wake_primary(&name);
+                    }
+                    let _ = done.send(());
+                })
+                .is_ok()
+            {
+                let _ = finished.recv_timeout(WAKE_TIMEOUT);
+            }
+        }
+        Ok(guard)
+    }
+
+    fn try_mutex(name: &str) -> io::Result<Option<OwnedHandle>> {
+        let name: Vec<_> = name.encode_utf16().chain([0]).collect();
+        // SAFETY: live NUL-terminated name, default security, no initial ownership.
+        // Read last error immediately, even when CreateMutexW returned a handle.
+        #[allow(unsafe_code)]
+        let (raw, status) = unsafe {
+            let raw = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
+            (raw, GetLastError())
+        };
+        if raw.is_null() {
+            return Err(io::Error::from_raw_os_error(status as i32));
+        }
+        // SAFETY: this call owns one non-null handle closed exactly once by Drop.
+        #[allow(unsafe_code)]
+        let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
+        if status == ERROR_ALREADY_EXISTS {
+            return Ok(None);
+        }
+        Ok(Some(handle))
+    }
+
+    fn wake_primary(name: &str) {
+        let start = Instant::now();
+        while start.elapsed() < WAKE_TIMEOUT {
+            // Opening a busy local pipe fails immediately. Never wait for a reply.
+            if let Ok(mut pipe) = std::fs::OpenOptions::new()
+                .write(true)
+                .security_qos_flags(SECURITY_IDENTIFICATION)
+                .open(name)
+            {
+                let mut pid = 0;
+                // SAFETY: pipe stays open throughout, and pid is a valid out parameter.
+                #[allow(unsafe_code)]
+                unsafe {
+                    if GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut pid) != 0 {
+                        AllowSetForegroundWindow(pid);
+                    }
+                }
+                if pipe.write_all(&[1]).is_ok() {
+                    return;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    pub(super) async fn listen() -> io::Result<()> {
+        listen_on(&pipe_name()?).await
+    }
+
+    async fn listen_on(name: &str) -> io::Result<()> {
+        let mut server = ServerOptions::new()
+            .first_pipe_instance(true)
+            .reject_remote_clients(true)
+            .access_outbound(false)
+            .create(name)?;
+        loop {
+            server.connect().await?;
+            if let Ok(Ok(1)) = tokio::time::timeout(WAKE_TIMEOUT, server.read_u8()).await {
+                emit_native_event(NativeEvent::Activate);
+            }
+            server.disconnect()?;
+        }
+    }
+
+    #[tokio::test]
+    async fn secondary_detects_mutex_and_wakes_listener_twice() -> io::Result<()> {
+        let mutex = format!(r"Local\sc-test-{}", std::process::id());
+        let guard = try_mutex(&mutex)?;
+        assert!(guard.is_some());
+        assert!(try_mutex(&mutex)?.is_none());
+        let name = format!("{}.test-{}", pipe_name()?, std::process::id());
+        let mut rx = super::subscribe_native_events();
+        let server_name = name.clone();
+        let listener = tokio::spawn(async move { listen_on(&server_name).await });
+        for _ in 0..2 {
+            let client_name = name.clone();
+            tokio::task::spawn_blocking(move || wake_primary(&client_name)).await?;
+            let event = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await?;
+            assert_eq!(event.ok(), Some(NativeEvent::Activate));
+        }
+        listener.abort();
+        drop(guard);
+        assert!(try_mutex(&mutex)?.is_some());
+        Ok(())
+    }
+}
+
+/// Keep the listener alive for exactly the lifetime of the iced subscription.
+#[cfg(windows)]
+pub async fn listen_for_activation() {
+    loop {
+        if let Err(error) = instance::listen().await {
+            tracing::warn!(%error, "activation pipe failed");
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}
+
 const APP_ICON_TEMPLATE_PNG: &[u8] = include_bytes!("../assets/icons/icon-128.png");
 const EVENT_BUS_CAP: usize = 64;
 
@@ -181,6 +356,9 @@ fn create_hicon_from_rgba(rgba: &[u8], width: u32, height: u32) -> Option<isize>
 /// Discrete events originating from the system tray menu/icon or hardware media keys.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NativeEvent {
+    /// A second launch always shows and focuses the main window.
+    #[cfg(windows)]
+    Activate,
     /// Left-click on the tray icon or `"Show / Hide"` menu item.
     TrayToggleWindow,
     /// Tray menu `"Play / Pause"` action.

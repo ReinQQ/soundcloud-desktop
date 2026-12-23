@@ -1,7 +1,8 @@
 //! GitHub Releases update checker and SHA-256-verified 1-click self-updater
-//! routed through the active proxy client.
+//! with direct-first release checks and optional proxy fallback.
 
 use crate::error::ScError;
+use crate::github::{direct_first, request_error};
 use crate::settings::{default_local_data_dir, redact_credentials_in_text};
 use crate::soundcloud::{read_response_bytes_bounded, SoundCloudClient};
 use futures::TryStreamExt;
@@ -53,7 +54,7 @@ pub struct UpdateInfo {
     pub exe_asset: Option<ReleaseAsset>,
     /// Portable Windows `.zip` archive asset, if present.
     pub zip_asset: Option<ReleaseAsset>,
-    /// Release `SHA256SUMS.txt` (or `.sha256`) checksum manifest, if present.
+    /// Release `SHA256SUMS.txt` checksum manifest, if present.
     pub checksums_asset: Option<ReleaseAsset>,
 }
 
@@ -61,7 +62,7 @@ impl UpdateInfo {
     /// Returns `true` when both an installable Windows asset and a SHA-256 checksum asset exist.
     #[must_use]
     pub const fn supports_one_click_update(&self) -> bool {
-        (self.exe_asset.is_some() || self.zip_asset.is_some()) && self.checksums_asset.is_some()
+        self.exe_asset.is_some() && self.checksums_asset.is_some()
     }
 }
 
@@ -246,24 +247,21 @@ pub fn parse_latest_release(bytes: &[u8], current_version: &str) -> Result<Optio
     let mut exe_asset = None;
     let mut zip_asset = None;
     let mut checksums_asset = None;
+    let archive_name = format!("soundcloud-desktop-{}-windows-x64.zip", rel.tag_name);
     for asset in rel.assets {
         if !is_allowed_update_asset_url(&asset.browser_download_url) {
             continue;
         }
-        let lower = asset.name.to_ascii_lowercase();
         let parsed = ReleaseAsset {
             name: asset.name,
             download_url: asset.browser_download_url,
             size: asset.size,
         };
-        if lower == "soundcloud-desktop.exe" {
+        if parsed.name == "soundcloud-desktop.exe" {
             exe_asset = Some(parsed);
-        } else if lower.ends_with(".zip") && lower.contains("windows") {
+        } else if parsed.name == archive_name {
             zip_asset = Some(parsed);
-        } else if lower == "sha256sums.txt"
-            || lower == "sha256sums"
-            || lower.ends_with(".sha256")
-        {
+        } else if parsed.name == "SHA256SUMS.txt" {
             checksums_asset = Some(parsed);
         }
     }
@@ -408,14 +406,30 @@ pub fn launch_staged_update_and_relaunch(_staged: &StagedUpdate) -> Result<(), S
 }
 
 impl SoundCloudClient {
-    /// Checks GitHub Releases for a newer stable version through the configured HTTP client/proxy.
+    /// Checks GitHub Releases for a newer stable version directly, then via the active proxy.
     ///
     /// # Errors
     ///
     /// Returns [`ScError`] on network, HTTP, size-limit, or JSON validation failures.
     pub async fn check_for_update(&self) -> Result<Option<UpdateInfo>, ScError> {
-        let client = self.http_client().await;
         tracing::info!(current = CURRENT_VERSION, "checking github releases for updates");
+        let (proxy_enabled, _) = self.proxy_config_sync();
+        direct_first("update check", proxy_enabled, |use_proxy| async move {
+            let client = if use_proxy {
+                self.http_client().await
+            } else {
+                reqwest::Client::builder()
+                    .no_proxy()
+                    .https_only(true)
+                    .build()
+                    .map_err(|e| request_error("GitHub API", e))?
+            };
+            Self::check_release(&client).await
+        })
+        .await
+    }
+
+    async fn check_release(client: &reqwest::Client) -> Result<Option<UpdateInfo>, ScError> {
         let resp = client
             .get(GITHUB_RELEASES_API)
             .header(
@@ -426,11 +440,7 @@ impl SoundCloudClient {
             .timeout(UPDATE_CHECK_TIMEOUT)
             .send()
             .await
-            .map_err(|e| {
-                let err = ScError::Network(redact_credentials_in_text(&e.to_string()));
-                tracing::warn!(error = %format_update_error(&err), "update check request failed");
-                err
-            })?;
+            .map_err(|e| request_error("GitHub API", e))?;
 
         let status = resp.status();
         let rate_limited = status == reqwest::StatusCode::FORBIDDEN
@@ -467,8 +477,9 @@ impl SoundCloudClient {
         }
         let body = read_response_bytes_bounded(resp, MAX_RELEASE_JSON_BYTES)
             .await
-            .inspect_err(|e| {
-                tracing::warn!(error = %format_update_error(e), "update check body read failed");
+            .map_err(|error| match error {
+                ScError::Network(_) => ScError::Network("GitHub release body read failed".into()),
+                other => other,
             })?;
         match parse_latest_release(&body, CURRENT_VERSION) {
             Ok(Some(info)) => {
@@ -668,6 +679,36 @@ impl SoundCloudClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn release_033_matches_workflow_assets_and_manifest() -> Result<(), ScError> {
+        let archive = "soundcloud-desktop-v0.3.3-windows-x64.zip";
+        let names = [
+            "soundcloud-desktop.exe",
+            archive,
+            "other-windows.zip",
+            "SHA256SUMS.txt",
+        ];
+        let assets = names.map(|name| {
+            serde_json::json!({
+                "name": name, "size": 42,
+                "browser_download_url": format!("{ALLOWED_ASSET_PREFIX}v0.3.3/{name}")
+            })
+        });
+        let release = serde_json::json!({
+            "tag_name": "v0.3.3", "html_url": format!("{ALLOWED_RELEASE_PREFIX}releases/tag/v0.3.3"),
+            "assets": assets
+        });
+        let info = parse_latest_release(release.to_string().as_bytes(), "0.3.2")?
+            .ok_or_else(|| ScError::Parse("expected patch upgrade".into()))?;
+        assert!(info.supports_one_click_update());
+        assert_eq!(info.zip_asset.as_ref().map(|a| a.name.as_str()), Some(archive));
+        let hash = format!("{:x}", Sha256::digest(b"zip"));
+        let sums = format!("{}  soundcloud-desktop.exe\n{hash}  {archive}\n", "a".repeat(64));
+        assert_eq!(parse_release_sha256_for_file(&sums, archive), Some(hash));
+        assert!(!is_newer_version("v0.3.3", "0.3.3"));
+        Ok(())
+    }
 
     #[test]
     fn semver_comparison_handles_v_prefix_and_prerelease() {

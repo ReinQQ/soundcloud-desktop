@@ -4,7 +4,7 @@
 //! - Right (~28%): Queue, Volume mute toggle, and slim 104px volume slider.
 
 use crate::app::Message;
-use crate::artwork::ArtworkStore;
+use crate::artwork::ArtworkView;
 use crate::canvas_widgets::{
     animated_heart_icon, transport_active_dot, transport_play_disc, transport_repeat_icon,
     transport_shuffle_icon, transport_skip_icon, WaveformScrubber,
@@ -12,7 +12,7 @@ use crate::canvas_widgets::{
 use crate::effects::{cover_glow_ring, player_glow_overlay, visualizer_bars_widget, VisualizerState};
 use crate::icons;
 use crate::models::{format_duration, truncate_ellipsis};
-use crate::motion::{waveform_reveal_scale, MotionState};
+use crate::motion::{MotionState};
 use crate::theme::{self, AppPalette, FONT_MONO, FONT_UI, FONT_UI_SEMIBOLD};
 use crate::views::common::{alt_badge, artwork_box};
 use iced::widget::{button, column, container, row, slider, space, stack, text, tooltip};
@@ -36,7 +36,7 @@ pub fn view<'a>(
     visual_level: f32,
     visualizer_mode: VisualizerMode,
     visualizer: &VisualizerState,
-    artwork: &'a ArtworkStore,
+    artwork: ArtworkView<'a>,
     is_liked: bool,
     _is_drm_blocked: bool,
     queue_open: bool,
@@ -301,7 +301,7 @@ pub fn view<'a>(
         (snapshot.position.as_secs_f32() / snapshot.duration.as_secs_f32()).clamp(0.0, 1.0)
     };
 
-    let reveal = waveform_reveal_scale(motion.dock_waveform_reveal.value());
+    let reveal = motion.dock_waveform_reveal.value();
     let scrubber_row = row![
         text(format_duration(snapshot.position))
             .size(10)
@@ -309,10 +309,15 @@ pub fn view<'a>(
             .color(pal.text_muted),
         WaveformScrubber::new(
             waveform,
-            progress,
+            motion.visual_progress(progress),
             snapshot.duration,
             pal,
-            Message::SeekRequested,
+            |position, dragged, hovered| Message::Scrub {
+                position,
+                detail: false,
+                dragged,
+                hovered
+            },
         )
         .with_energy(visual_level, is_playing)
         .with_motion(

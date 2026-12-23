@@ -2,11 +2,11 @@
 //! Account popover menu, and non-blocking toast notifications.
 
 use crate::app::{ActiveModal, Message, ToastNotice};
-use crate::artwork::ArtworkStore;
-use crate::canvas_widgets::{pill_toggle, pill_toggle_at, sliding_tab_backdrop};
+use crate::artwork::ArtworkView;
+use crate::canvas_widgets::{passive_when, pill_toggle_at, sliding_tab_backdrop};
 use crate::icons;
 use crate::models::{format_bytes, truncate_ellipsis, UiPlaylist, UserProfile};
-use crate::motion::clamp01;
+use crate::motion::{clamp01, MotionState, OverlayMotion};
 use crate::theme::{
     self, AccentGradient, AppPalette, FONT_MONO, FONT_UI_BOLD, FONT_UI_MEDIUM, FONT_UI_SEMIBOLD,
     STATUS_ERR, STATUS_OK, STATUS_WARN,
@@ -14,13 +14,13 @@ use crate::theme::{
 use crate::views::common::artwork_box;
 use iced::widget::image::{FilterMethod, Handle as ImageHandle, Image};
 use iced::widget::{
-    button, center, column, container, mouse_area, opaque, pick_list, row, scrollable, slider,
+    button, center, column, container, mouse_area, opaque, row, scrollable, slider,
     space, text, text_input, Stack,
 };
 use iced::{Alignment, Border, Color, ContentFit, Element, Length, Padding};
 use sc_audio::{EQ_BAND_LABELS, EQ_MAX_DB, EQ_MIN_DB};
 use sc_core::{
-    AccentPreset, CacheUsage, EqPreset, ProxyTestDetails, SnowMode, ThemeMode, UpdateInfo,
+    AnimationFps, RenderBackend, AccentPreset, CacheUsage, EqPreset, ProxyTestDetails, SnowMode, ThemeMode, UpdateInfo,
     VisualizerMode, YtdlpStatus, CURRENT_VERSION,
 };
 
@@ -28,6 +28,8 @@ const BTN_H: f32 = 34.0;
 
 /// View-only snapshot passed to [`view_modal`] for Settings modal fields.
 pub struct SettingsModalView<'a> {
+    /// Per-control transitions for the current frame.
+    pub motion: &'a MotionState,
     /// Compact filter query typed at the top of the Settings modal.
     pub search_query: &'a str,
     /// Draft theme mode.
@@ -52,6 +54,14 @@ pub struct SettingsModalView<'a> {
     pub ambient_glow_intensity: f32,
     /// Draft falling snow overlay mode (`Off` / `Light` / `Heavy`).
     pub snow_mode: SnowMode,
+    /// Live animation preference.
+    pub fps: AnimationFps,
+    /// Next launch preference.
+    pub backend: RenderBackend,
+    /// Startup backend.
+    pub active: RenderBackend,
+    /// Why the startup API was selected.
+    pub backend_source: crate::BackendSource,
     /// Draft live PCM audio visualizer mode (`Off` / `PlayerGlow` / `MinimalBars`).
     pub visualizer_mode: VisualizerMode,
     /// Live 5-band equalizer enable toggle.
@@ -82,6 +92,8 @@ pub struct SettingsModalView<'a> {
     pub ytdlp_status: &'a YtdlpStatus,
     /// Whether an in-app `yt-dlp` download/update is currently running.
     pub ytdlp_downloading: bool,
+    /// Last installation error, kept next to the status across modal reopenings.
+    pub ytdlp_error: Option<&'a str>,
     /// Whether a recent `yt-dlp` attempt hit YouTube's bot check on the active proxy IP.
     pub ytdlp_bot_check_seen: bool,
     /// Draft audio output device name (`None` = system default).
@@ -124,10 +136,18 @@ pub struct SettingsModalView<'a> {
 
 /// View-only snapshot passed to [`view_modal`] for `AddToPlaylist`.
 pub struct AddToPlaylistModalView<'a> {
+    /// Per-control transitions for the current frame.
+    pub motion: &'a MotionState,
     /// Target track ID.
     pub track_id: u64,
     /// User's playlists.
     pub playlists: &'a [UiPlaylist],
+    /// Signed-in owner.
+    pub user_id: Option<u64>,
+    /// Playlist and removal flag of the pending toggle.
+    pub pending: Option<(i64, bool)>,
+    /// Playlists whose membership could not be verified.
+    pub failed: &'a std::collections::HashSet<i64>,
     /// Filter query typed inside the modal.
     pub filter: &'a str,
     /// Whether inline `+ New Playlist` creator is open.
@@ -195,7 +215,7 @@ pub struct EqPopoverView {
     /// Animated thumb position (`0.0` = off, `1.0` = on) for the normalization toggle.
     pub norm_thumb: f32,
     /// Eased open/close animation progress (`0.0..=1.0`).
-    pub progress: f32,
+    pub motion: OverlayMotion,
     /// `true` while open; `false` during fade-out so clicks pass straight through.
     pub interactive: bool,
 }
@@ -203,18 +223,15 @@ pub struct EqPopoverView {
 fn modal_backdrop<'a>(
     content: Element<'a, Message>,
     pal: AppPalette,
-    enter_progress: f32,
+    motion: OverlayMotion,
     allow_backdrop_close: bool,
     interactive: bool,
 ) -> Element<'a, Message> {
-    let p = clamp01(enter_progress);
+    let p = motion.opacity.value();
     let scrim_alpha = pal.scrim_alpha * p;
-    let settle_top = 18.0 * (1.0 - p);
-    let card_body: Element<'a, Message> = if interactive {
-        opaque(content)
-    } else {
-        content
-    };
+    // A centered container shifts the card by half its extra top padding.
+    let settle_top = 2.0 * motion.offset.value();
+    let card_body = opaque(content);
     let settled = container(card_body).padding(Padding {
         top: settle_top,
         right: 0.0,
@@ -228,11 +245,11 @@ fn modal_backdrop<'a>(
             background: Some(Color::from_rgba(0.0, 0.0, 0.0, scrim_alpha).into()),
             ..Default::default()
         });
-    if interactive && allow_backdrop_close {
-        mouse_area(backdrop).on_press(Message::CloseModal).into()
-    } else {
-        backdrop.into()
+    let mut layer = mouse_area(backdrop);
+    if allow_backdrop_close {
+        layer = layer.on_press(Message::CloseModal);
     }
+    passive_when(opaque(layer), !interactive)
 }
 
 fn modal_header<'a>(title: &'static str, allow_close: bool, pal: AppPalette) -> Element<'a, Message> {
@@ -286,7 +303,26 @@ fn section_eyebrow<'a>(label: &'static str, pal: AppPalette) -> Element<'a, Mess
         .into()
 }
 
+fn animated_switch<'a>(
+    motion: &MotionState,
+    index: usize,
+    message: Message,
+    pal: AppPalette,
+) -> Element<'a, Message> {
+    mouse_area(pill_toggle_at(
+        Some(motion.switch_hover[index].value()),
+        motion.switches[index].value(),
+        message,
+        pal,
+    ))
+    .on_enter(Message::SwitchHover(index, true))
+    .on_exit(Message::SwitchHover(index, false))
+    .into()
+}
+
 fn switch_row<'a>(
+    motion: &MotionState,
+    index: usize,
     label: &'static str,
     subtitle: Option<&'static str>,
     is_on: bool,
@@ -312,7 +348,7 @@ fn switch_row<'a>(
             .into(),
     };
 
-    let sw = pill_toggle(is_on, on_toggle(!is_on), pal);
+    let sw = animated_switch(motion, index, on_toggle(!is_on), pal);
 
     row![label_col, sw]
         .spacing(16)
@@ -371,11 +407,11 @@ fn eye_toggle_btn<'a>(revealed: bool, msg: Message, pal: AppPalette) -> Element<
 #[must_use]
 pub fn view_account_menu<'a>(
     user: &'a UserProfile,
-    progress: f32,
+    motion: OverlayMotion,
     interactive: bool,
     pal: AppPalette,
 ) -> Element<'a, Message> {
-    let p = clamp01(progress);
+    let pal = pal.faded(motion.opacity.value());
     let menu = container(
         column![
             container(
@@ -383,21 +419,11 @@ pub fn view_account_menu<'a>(
                     text(&user.username)
                         .size(13)
                         .font(FONT_UI_SEMIBOLD)
-                        .color(Color::from_rgba(
-                            pal.text_primary.r,
-                            pal.text_primary.g,
-                            pal.text_primary.b,
-                            p,
-                        )),
+                        .color(pal.text_primary),
                     text(format!("ID {}", user.id))
                         .size(10.5)
                         .font(FONT_MONO)
-                        .color(Color::from_rgba(
-                            pal.text_muted.r,
-                            pal.text_muted.g,
-                            pal.text_muted.b,
-                            p,
-                        )),
+                        .color(pal.text_muted),
                 ]
                 .spacing(2),
             )
@@ -413,19 +439,9 @@ pub fn view_account_menu<'a>(
         .width(Length::Fixed(192.0)),
     )
     .padding(6)
-    .style(move |_| {
-        let mut s = theme::modal_card(pal);
-        if let Some(iced::Background::Color(mut bg)) = s.background {
-            bg.a *= p;
-            s.background = Some(bg.into());
-        }
-        s.border.color.a *= p;
-        s.shadow.color.a *= p;
-        s
-    });
-
-    let body: Element<'a, Message> = if interactive { opaque(menu) } else { menu.into() };
-    let slide_top = 48.0 - 8.0 * (1.0 - p);
+    .style(move |_| theme::modal_card(pal));
+    let body = opaque(menu);
+    let slide_top = 48.0 + motion.offset.value();
     let positioned = container(body)
         .width(Length::Fill)
         .height(Length::Fill)
@@ -438,19 +454,17 @@ pub fn view_account_menu<'a>(
             left: 0.0,
         });
 
-    if interactive {
-        mouse_area(positioned)
-            .on_press(Message::CloseAccountMenu)
-            .into()
-    } else {
-        positioned.into()
-    }
+    passive_when(
+        mouse_area(positioned).on_press(Message::CloseAccountMenu).into(),
+        !interactive,
+    )
 }
 
 /// Renders the compact frosted Equalizer popover anchored above the dock's EQ button.
 #[must_use]
 pub fn view_eq_popover<'a>(v: EqPopoverView, pal: AppPalette) -> Element<'a, Message> {
-    let p = clamp01(v.progress);
+    let p = v.motion.opacity.value();
+    let pal = pal.faded(p);
     let accent_mid = pal.accent_gradient.sample(0.5);
     let is_custom = v.preset == EqPreset::Custom;
     let is_flat = v.preset == EqPreset::Flat
@@ -462,14 +476,9 @@ pub fn view_eq_popover<'a>(v: EqPopoverView, pal: AppPalette) -> Element<'a, Mes
                 .size(10.5)
                 .font(FONT_UI_MEDIUM)
                 .color(if is_flat {
-                    Color::from_rgba(pal.text_muted.r, pal.text_muted.g, pal.text_muted.b, p)
+                    pal.text_muted
                 } else {
-                    Color::from_rgba(
-                        pal.text_secondary.r,
-                        pal.text_secondary.g,
-                        pal.text_secondary.b,
-                        p,
-                    )
+                    pal.text_secondary
                 }),
         )
         .height(Length::Fixed(24.0))
@@ -489,21 +498,15 @@ pub fn view_eq_popover<'a>(v: EqPopoverView, pal: AppPalette) -> Element<'a, Mes
                 if v.enabled { accent_mid.b } else { pal.text_secondary.b },
                 p,
             ),
-        )
-        .opacity(p),
+        ),
         text("Equalizer")
             .size(13.0)
             .font(FONT_UI_BOLD)
-            .color(Color::from_rgba(
-                pal.text_primary.r,
-                pal.text_primary.g,
-                pal.text_primary.b,
-                p,
-            )),
+            .color(pal.text_primary),
         space::horizontal(),
         reset_btn,
         pill_toggle_at(
-            v.enabled,
+            None,
             v.enabled_thumb,
             Message::EqEnabledChanged(!v.enabled),
             pal,
@@ -522,19 +525,9 @@ pub fn view_eq_popover<'a>(v: EqPopoverView, pal: AppPalette) -> Element<'a, Mes
                     .size(10.0)
                     .font(FONT_UI_MEDIUM)
                     .color(if selected {
-                        Color::from_rgba(
-                            pal.text_primary.r,
-                            pal.text_primary.g,
-                            pal.text_primary.b,
-                            p,
-                        )
+                        pal.text_primary
                     } else {
-                        Color::from_rgba(
-                            pal.text_secondary.r,
-                            pal.text_secondary.g,
-                            pal.text_secondary.b,
-                            p,
-                        )
+                        pal.text_secondary
                     })
                     .wrapping(text::Wrapping::None),
             )
@@ -543,18 +536,18 @@ pub fn view_eq_popover<'a>(v: EqPopoverView, pal: AppPalette) -> Element<'a, Mes
             .style(move |_, status| {
                 let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
                 let bg = if selected {
-                    Color::from_rgba(pal.accent_soft.r, pal.accent_soft.g, pal.accent_soft.b, pal.accent_soft.a * p)
+                    pal.accent_soft
                 } else if hovered {
-                    Color::from_rgba(pal.surface_hover.r, pal.surface_hover.g, pal.surface_hover.b, pal.surface_hover.a * p)
+                    pal.surface_hover
                 } else {
-                    Color::from_rgba(pal.segment_track.r, pal.segment_track.g, pal.segment_track.b, pal.segment_track.a * p)
+                    pal.segment_track
                 };
                 let bd = if selected {
                     Color::from_rgba(accent_mid.r, accent_mid.g, accent_mid.b, 0.72 * p)
                 } else if hovered {
-                    Color::from_rgba(pal.border_strong.r, pal.border_strong.g, pal.border_strong.b, pal.border_strong.a * p)
+                    pal.border_strong
                 } else {
-                    Color::from_rgba(pal.modal_border.r, pal.modal_border.g, pal.modal_border.b, pal.modal_border.a * p)
+                    pal.modal_border
                 };
                 button::Style {
                     background: Some(bg.into()),
@@ -577,22 +570,12 @@ pub fn view_eq_popover<'a>(v: EqPopoverView, pal: AppPalette) -> Element<'a, Mes
                 text("Custom")
                     .size(10.0)
                     .font(FONT_UI_MEDIUM)
-                    .color(Color::from_rgba(
-                        pal.accent_text.r,
-                        pal.accent_text.g,
-                        pal.accent_text.b,
-                        p,
-                    )),
+                    .color(pal.accent_text),
             )
             .padding([5, 9])
             .style(move |_| container::Style {
                 background: Some(
-                    Color::from_rgba(
-                        pal.accent_soft.r,
-                        pal.accent_soft.g,
-                        pal.accent_soft.b,
-                        pal.accent_soft.a * p,
-                    )
+                    pal.accent_soft
                     .into(),
                 ),
                 border: Border {
@@ -635,12 +618,7 @@ pub fn view_eq_popover<'a>(v: EqPopoverView, pal: AppPalette) -> Element<'a, Mes
                     .size(10.0)
                     .font(FONT_MONO)
                     .color(if v.enabled && db.abs() > 0.05 {
-                        Color::from_rgba(
-                            pal.accent_text.r,
-                            pal.accent_text.g,
-                            pal.accent_text.b,
-                            p,
-                        )
+                        pal.accent_text
                     } else {
                         Color::from_rgba(
                             pal.text_muted.r,
@@ -662,25 +640,15 @@ pub fn view_eq_popover<'a>(v: EqPopoverView, pal: AppPalette) -> Element<'a, Mes
             text("Volume normalization")
                 .size(11.5)
                 .font(FONT_UI_MEDIUM)
-                .color(Color::from_rgba(
-                    pal.text_primary.r,
-                    pal.text_primary.g,
-                    pal.text_primary.b,
-                    p,
-                )),
+                .color(pal.text_primary),
             text("Smooth RMS leveling & soft limiter")
                 .size(9.5)
-                .color(Color::from_rgba(
-                    pal.text_muted.r,
-                    pal.text_muted.g,
-                    pal.text_muted.b,
-                    p,
-                )),
+                .color(pal.text_muted),
         ]
         .spacing(2)
         .width(Length::Fill),
         pill_toggle_at(
-            v.volume_normalization,
+            None,
             v.norm_thumb,
             Message::VolumeNormChanged(!v.volume_normalization),
             pal,
@@ -712,7 +680,7 @@ pub fn view_eq_popover<'a>(v: EqPopoverView, pal: AppPalette) -> Element<'a, Mes
     .style(move |_| {
         let mut s = theme::modal_card(pal);
         if let Some(iced::Background::Color(mut bg)) = s.background {
-            bg.a = (bg.a * 0.94).min(0.96) * p;
+            bg.a = (bg.a * 0.94).min(0.96);
             s.background = Some(bg.into());
         }
         s.border = Border {
@@ -733,12 +701,8 @@ pub fn view_eq_popover<'a>(v: EqPopoverView, pal: AppPalette) -> Element<'a, Mes
         s
     });
 
-    let body: Element<'a, Message> = if v.interactive {
-        opaque(card)
-    } else {
-        card.into()
-    };
-    let bottom_pad = 92.0 - 12.0 * (1.0 - p);
+    let body = opaque(card);
+    let bottom_pad = 92.0 - v.motion.offset.value();
     let positioned = container(body)
         .width(Length::Fill)
         .height(Length::Fill)
@@ -751,13 +715,10 @@ pub fn view_eq_popover<'a>(v: EqPopoverView, pal: AppPalette) -> Element<'a, Mes
             left: 0.0,
         });
 
-    if v.interactive {
-        mouse_area(positioned)
-            .on_press(Message::CloseEqPopover)
-            .into()
-    } else {
-        positioned.into()
-    }
+    passive_when(
+        mouse_area(positioned).on_press(Message::CloseEqPopover).into(),
+        !v.interactive,
+    )
 }
 
 fn menu_action_btn<'a>(label: &'static str, msg: Message, pal: AppPalette) -> Element<'a, Message> {
@@ -783,8 +744,8 @@ pub fn view_modal<'a>(
     settings: SettingsModalView<'a>,
     add_playlist: AddToPlaylistModalView<'a>,
     edit_profile: EditProfileModalView<'a>,
-    artwork: &'a ArtworkStore,
-    enter_progress: f32,
+    artwork: ArtworkView<'a>,
+    motion: OverlayMotion,
     interactive: bool,
     pal: AppPalette,
 ) -> Element<'a, Message> {
@@ -796,6 +757,7 @@ pub fn view_modal<'a>(
         ActiveModal::Hotkeys => true,
     };
 
+    let pal = pal.faded(motion.opacity.value());
     let card = match modal {
         ActiveModal::SignIn => sign_in_card(sign_in, pal),
         ActiveModal::Settings => settings_card(settings, pal),
@@ -803,7 +765,7 @@ pub fn view_modal<'a>(
         ActiveModal::EditProfile => edit_profile_card(edit_profile, artwork, pal),
         ActiveModal::Hotkeys => hotkeys_card(settings.global_hotkeys_enabled, pal),
     };
-    modal_backdrop(card, pal, enter_progress, allow_close, interactive)
+    modal_backdrop(card, pal, motion, allow_close, interactive)
 }
 
 fn hotkeys_card<'a>(global_enabled: bool, pal: AppPalette) -> Element<'a, Message> {
@@ -853,7 +815,7 @@ fn hotkeys_card<'a>(global_enabled: bool, pal: AppPalette) -> Element<'a, Messag
             space::horizontal(),
             text(global_status)
                 .size(10.0)
-                .color(if global_enabled { STATUS_OK } else { pal.text_muted }),
+                .color(if global_enabled { STATUS_OK.scale_alpha(pal.text_primary.a) } else { pal.text_muted }),
         ]
         .align_y(Alignment::Center),
         key_row("Ctrl + Alt + Space", "Play / Pause"),
@@ -982,7 +944,11 @@ fn sign_in_card<'a>(v: SignInModalView<'a>, pal: AppPalette) -> Element<'a, Mess
     );
 
     if let Some(err) = v.error {
-        body = body.push(text(err).size(12).color(STATUS_ERR));
+        body = body.push(
+            text(err)
+                .size(12)
+                .color(STATUS_ERR.scale_alpha(pal.text_primary.a)),
+        );
     }
 
     let footer = container(
@@ -1057,7 +1023,11 @@ fn accent_preset_pill<'a>(
     let preview_grad = if preset == AccentPreset::AdaptiveCoverGlow {
         pal.accent_gradient
     } else {
-        AccentGradient::from_preset(preset)
+        let gradient = AccentGradient::from_preset(preset);
+        AccentGradient {
+            start: gradient.start.scale_alpha(pal.text_primary.a),
+            end: gradient.end.scale_alpha(pal.text_primary.a),
+        }
     };
     let swatch = container(space::horizontal().width(Length::Fixed(14.0)))
         .width(Length::Fixed(14.0))
@@ -1065,7 +1035,7 @@ fn accent_preset_pill<'a>(
         .style(move |_| container::Style {
             background: Some(preview_grad.linear_diagonal().into()),
             border: Border {
-                color: Color::from_rgba(1.0, 1.0, 1.0, 0.25),
+                color: Color::from_rgba(1.0, 1.0, 1.0, 0.25 * pal.text_primary.a),
                 width: 1.0,
                 radius: 4.0.into(),
             },
@@ -1199,7 +1169,13 @@ fn slider_setting_row<'a>(
 
 fn settings_card<'a>(v: SettingsModalView<'a>, pal: AppPalette) -> Element<'a, Message> {
     let query_lc = v.search_query.trim().to_ascii_lowercase();
-    let show_appearance = matches_settings_filter(
+    let show_rate = matches_settings_filter(
+        &query_lc, "appearance animation animations fps frame rate disable off 30 60 120 144 240",
+    );
+    let show_renderer = matches_settings_filter(
+        &query_lc, "appearance renderer backend graphics vulkan dx12 restart",
+    );
+    let show_appearance = show_rate || show_renderer || matches_settings_filter(
         &query_lc,
         "appearance audio theme dark gray amoled accent gradient palette coral flame solar lime neon iris warmth adaptive cover glow custom background wallpaper image gif webp dim scrim blur panel opacity ambient glow snow falling visualizer bars spectrum pcm output device speaker",
     );
@@ -1296,7 +1272,7 @@ fn settings_card<'a>(v: SettingsModalView<'a>, pal: AppPalette) -> Element<'a, M
                     2,
                     2.0,
                     pal.segment_active,
-                    Color::from_rgba(1.0, 1.0, 1.0, 0.08),
+                    Color::from_rgba(1.0, 1.0, 1.0, 0.08 * pal.text_primary.a),
                     6.0,
                 ))
                 .push(
@@ -1368,26 +1344,12 @@ fn settings_card<'a>(v: SettingsModalView<'a>, pal: AppPalette) -> Element<'a, M
         .unwrap_or_else(|| "System default".to_string());
 
     let picker = Stack::new()
-        .push(
-            pick_list(device_options, Some(selected_device), |choice| {
-                if choice == "System default" {
-                    Message::DraftAudioDeviceChanged(None)
-                } else {
-                    Message::DraftAudioDeviceChanged(Some(choice))
-                }
-            })
-            .width(Length::Fixed(272.0))
-            .padding(Padding {
-                top: 7.0,
-                right: 30.0,
-                bottom: 7.0,
-                left: 12.0,
-            })
-            .text_size(11.5)
-            .handle(pick_list::Handle::None)
-            .style(theme::pick_list_style(pal))
-            .menu_style(theme::pick_menu_style(pal)),
-        )
+        .push(super::device_picker::view(
+            device_options,
+            selected_device,
+            v.motion.device_menu,
+            pal,
+        ))
         .push(
             container(icons::chevron_down(13.5, pal.text_secondary))
                 .width(Length::Fixed(272.0))
@@ -1423,7 +1385,7 @@ fn settings_card<'a>(v: SettingsModalView<'a>, pal: AppPalette) -> Element<'a, M
                     4,
                     2.0,
                     pal.segment_active,
-                    Color::from_rgba(1.0, 1.0, 1.0, 0.08),
+                    Color::from_rgba(1.0, 1.0, 1.0, 0.08 * pal.text_primary.a),
                     6.0,
                 ))
                 .push(
@@ -1444,6 +1406,7 @@ fn settings_card<'a>(v: SettingsModalView<'a>, pal: AppPalette) -> Element<'a, M
 
     let proxy_input_row = row![
         text_input("socks5://user:pass@127.0.0.1:10808", v.proxy_url)
+            .id("proxy-url")
             .secure(!v.proxy_revealed)
             .font(FONT_MONO)
             .size(11.5)
@@ -1452,17 +1415,6 @@ fn settings_card<'a>(v: SettingsModalView<'a>, pal: AppPalette) -> Element<'a, M
             .on_input(Message::DraftProxyUrlChanged)
             .style(theme::field_input_style(pal)),
         eye_toggle_btn(v.proxy_revealed, Message::ToggleProxyReveal, pal),
-        uniform_btn(
-            if v.proxy_testing {
-                "Testing..."
-            } else {
-                "Test Proxy"
-            },
-            false,
-            !v.proxy_testing && !v.saving,
-            Message::TestProxy,
-            pal,
-        ),
     ]
     .spacing(8)
     .align_y(Alignment::Center);
@@ -1576,7 +1528,7 @@ fn settings_card<'a>(v: SettingsModalView<'a>, pal: AppPalette) -> Element<'a, M
                 bg_controls = bg_controls.push(
                     text(note)
                         .size(10.0)
-                        .color(STATUS_WARN),
+                        .color(STATUS_WARN.scale_alpha(pal.text_primary.a)),
                 );
             }
 
@@ -1622,6 +1574,8 @@ fn settings_card<'a>(v: SettingsModalView<'a>, pal: AppPalette) -> Element<'a, M
                 ));
 
                 bg_controls = bg_controls.push(switch_row(
+                    v.motion,
+                    0,
                     "Auto-match accent from background",
                     Some("Derives the 2-color gradient directly from your background image"),
                     v.bg_auto_accent,
@@ -1644,6 +1598,90 @@ fn settings_card<'a>(v: SettingsModalView<'a>, pal: AppPalette) -> Element<'a, M
                         ..Default::default()
                     }),
             );
+        }
+        if show_rate || query_lc.is_empty() {
+            let pills = AnimationFps::ALL.into_iter().map(|rate| {
+                option_choice_pill(rate.label(), rate == v.fps, Message::DraftRate(rate), pal)
+            });
+            let hint = if v.fps == AnimationFps::Off && v.snow_mode != SnowMode::Off {
+                "Transitions off · Snowfall paused"
+            } else {
+                "Frames per second · Off pauses transitions and snow"
+            };
+            content = content.push(
+                column![
+                    text("Animations")
+                        .size(11.5)
+                        .font(FONT_UI_MEDIUM)
+                        .color(pal.text_primary),
+                    text(hint).size(10).color(pal.text_muted),
+                    iced::widget::Row::with_children(pills).spacing(4),
+                ]
+                .spacing(6),
+            );
+        }
+        if show_renderer || query_lc.is_empty() {
+            let mut section = column![
+                text("Renderer")
+                    .size(11.5)
+                    .font(FONT_UI_MEDIUM)
+                    .color(pal.text_primary)
+            ]
+            .spacing(6);
+            if cfg!(feature = "renderer-wgpu") {
+                let pills = [RenderBackend::Vulkan, RenderBackend::Dx12]
+                    .into_iter()
+                    .map(|api| {
+                        option_choice_pill(
+                            api.label(),
+                            api == v.backend,
+                            Message::DraftBackend(api),
+                            pal,
+                        )
+                    });
+                use crate::BackendSource;
+                let overridden = matches!(
+                    v.backend_source,
+                    BackendSource::Environment | BackendSource::OtherEnvironment
+                );
+                let status = match v.backend_source {
+                    BackendSource::Saved => format!("Active: {}", v.active.label()),
+                    BackendSource::Fallback => "Active: DX12 (Vulkan unavailable)".to_owned(),
+                    BackendSource::Environment => {
+                        format!("Active: {} (WGPU_BACKEND override)", v.active.label())
+                    }
+                    BackendSource::OtherEnvironment => "Active: WGPU_BACKEND override".to_owned(),
+                };
+                section = section
+                    .push(text(status).size(10).color(pal.text_muted))
+                    .push(iced::widget::Row::with_children(pills).spacing(6));
+                if v.backend != v.active || v.backend_source == BackendSource::OtherEnvironment {
+                    section = section.push(
+                        row![
+                            text(if overridden {
+                                "Remove override before restart"
+                            } else {
+                                "Restart required to apply"
+                            })
+                            .size(10)
+                            .color(pal.text_secondary),
+                            space::horizontal(),
+                            uniform_btn(
+                                "Restart now",
+                                false,
+                                !v.saving && !v.update_installing && !overridden,
+                                Message::SaveAndRestart,
+                                pal
+                            ),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                    );
+                }
+            } else {
+                section = section.push(text("Active: Tiny-skia").size(10).color(pal.text_muted));
+            }
+            content = content.push(section);
         }
         if show_snow_row || query_lc.is_empty() {
             let snow_pills: Vec<Element<'a, Message>> = SnowMode::ALL
@@ -1760,6 +1798,8 @@ fn settings_card<'a>(v: SettingsModalView<'a>, pal: AppPalette) -> Element<'a, M
         content = push_section_sep(content, &mut section_count);
         content = content.push(section_eyebrow("NETWORK & PROXY", pal));
         content = content.push(switch_row(
+            v.motion,
+            1,
             "Route traffic through proxy",
             Some("Applies to API calls, streams, and artwork"),
             v.proxy_enabled,
@@ -1773,6 +1813,17 @@ fn settings_card<'a>(v: SettingsModalView<'a>, pal: AppPalette) -> Element<'a, M
                     .color(pal.text_secondary),
                 space::horizontal(),
                 protocol_segment,
+                uniform_btn(
+                    if v.proxy_testing {
+                        "Testing..."
+                    } else {
+                        "Test Proxy"
+                    },
+                    false,
+                    !v.proxy_testing && !v.saving,
+                    Message::TestProxy,
+                    pal,
+                ),
             ]
             .spacing(16)
             .align_y(Alignment::Center),
@@ -1780,7 +1831,11 @@ fn settings_card<'a>(v: SettingsModalView<'a>, pal: AppPalette) -> Element<'a, M
         content = content.push(proxy_input_row);
 
         if let Some(res) = v.proxy_test_result {
-            let color = if res.success { STATUS_OK } else { STATUS_ERR };
+            let color = if res.success {
+                STATUS_OK.scale_alpha(pal.text_primary.a)
+            } else {
+                STATUS_ERR.scale_alpha(pal.text_primary.a)
+            };
             let header_line = if res.success {
                 format!(
                     "Proxy connected · {} {}",
@@ -1894,6 +1949,8 @@ fn settings_card<'a>(v: SettingsModalView<'a>, pal: AppPalette) -> Element<'a, M
 
         if show_ytdlp_row || query_lc.is_empty() {
             content = content.push(switch_row(
+                v.motion,
+                2,
                 "Fallback via yt-dlp for Widevine DRM",
                 Some("Plays matched audio via active proxy (never skips Region/Go+ checks)"),
                 v.ytdlp_fallback_enabled,
@@ -1907,7 +1964,7 @@ fn settings_card<'a>(v: SettingsModalView<'a>, pal: AppPalette) -> Element<'a, M
                     .source
                     .map(|s| s.label())
                     .unwrap_or("local");
-                (format!("yt-dlp {ver} ({src})"), STATUS_OK)
+                (format!("yt-dlp {ver} ({src})"), STATUS_OK.scale_alpha(pal.text_primary.a))
             } else {
                 ("Not installed".to_string(), pal.text_muted)
             };
@@ -1936,11 +1993,18 @@ fn settings_card<'a>(v: SettingsModalView<'a>, pal: AppPalette) -> Element<'a, M
                 .spacing(8)
                 .align_y(Alignment::Center),
             );
+            if let Some(error) = v.ytdlp_error {
+                content = content.push(
+                    text(error)
+                        .size(12)
+                        .color(STATUS_ERR.scale_alpha(pal.text_primary.a)),
+                );
+            }
             if v.ytdlp_bot_check_seen {
                 content = content.push(
                     text("Last attempt blocked by YouTube bot check on active proxy IP")
                         .size(10.5)
-                        .color(STATUS_WARN),
+                        .color(STATUS_WARN.scale_alpha(pal.text_primary.a)),
                 );
             }
         }
@@ -1951,6 +2015,8 @@ fn settings_card<'a>(v: SettingsModalView<'a>, pal: AppPalette) -> Element<'a, M
         content = content.push(section_eyebrow("INTEGRATIONS & WINDOW", pal));
         if show_discord_row || query_lc.is_empty() {
             content = content.push(switch_row(
+                v.motion,
+                3,
                 "Discord Rich Presence",
                 Some("Show active track status in Discord"),
                 v.discord_enabled,
@@ -1960,6 +2026,8 @@ fn settings_card<'a>(v: SettingsModalView<'a>, pal: AppPalette) -> Element<'a, M
         }
         if show_tray_row || query_lc.is_empty() {
             content = content.push(switch_row(
+                v.motion,
+                4,
                 "Minimize to tray on close",
                 Some("Keep audio playing in the background"),
                 v.minimize_to_tray,
@@ -1969,6 +2037,8 @@ fn settings_card<'a>(v: SettingsModalView<'a>, pal: AppPalette) -> Element<'a, M
         }
         if show_hotkeys_row || query_lc.is_empty() {
             content = content.push(switch_row(
+                v.motion,
+                5,
                 "Global hotkeys (Windows)",
                 Some("Ctrl+Alt+Space (Play/Pause), Left/Right (Prev/Next), L (Like)"),
                 v.global_hotkeys_enabled,
@@ -2010,10 +2080,13 @@ fn settings_card<'a>(v: SettingsModalView<'a>, pal: AppPalette) -> Element<'a, M
         } else if let Some(info) = v.available_update {
             (
                 format!("v{CURRENT_VERSION} — Update available: v{}", info.version),
-                STATUS_OK,
+                STATUS_OK.scale_alpha(pal.text_primary.a),
             )
         } else if let Some(err) = v.update_error {
-            (format!("v{CURRENT_VERSION} — {err}"), STATUS_ERR)
+            (
+                format!("v{CURRENT_VERSION} — {err}"),
+                STATUS_ERR.scale_alpha(pal.text_primary.a),
+            )
         } else {
             (format!("v{CURRENT_VERSION} — Up to date"), pal.text_secondary)
         };
@@ -2059,7 +2132,11 @@ fn settings_card<'a>(v: SettingsModalView<'a>, pal: AppPalette) -> Element<'a, M
         if let Some(err) = v.update_error
             && v.available_update.is_some()
         {
-            content = content.push(text(err).size(10.5).color(STATUS_ERR));
+            content = content.push(
+                text(err)
+                    .size(10.5)
+                    .color(STATUS_ERR.scale_alpha(pal.text_primary.a)),
+            );
         }
     }
 
@@ -2108,7 +2185,7 @@ fn settings_card<'a>(v: SettingsModalView<'a>, pal: AppPalette) -> Element<'a, M
                         .size(10.5)
                         .font(FONT_MONO)
                         .color(if v.datadome_is_set {
-                            STATUS_OK
+                            STATUS_OK.scale_alpha(pal.text_primary.a)
                         } else {
                             pal.text_muted
                         }),
@@ -2155,7 +2232,11 @@ fn settings_card<'a>(v: SettingsModalView<'a>, pal: AppPalette) -> Element<'a, M
     }
 
     if let Some(err) = v.error {
-        content = content.push(text(err).size(12).color(STATUS_ERR));
+        content = content.push(
+            text(err)
+                .size(12)
+                .color(STATUS_ERR.scale_alpha(pal.text_primary.a)),
+        );
     }
 
     let mut search_bar_row = row![
@@ -2295,7 +2376,7 @@ fn scheme_segment<'a>(
 
 fn add_to_playlist_card<'a>(
     v: AddToPlaylistModalView<'a>,
-    artwork: &'a ArtworkStore,
+    artwork: ArtworkView<'a>,
     pal: AppPalette,
 ) -> Element<'a, Message> {
     let mut body = column![
@@ -2331,8 +2412,9 @@ fn add_to_playlist_card<'a>(
                         .style(theme::field_input_style(pal)),
                     row![
                         row![
-                            pill_toggle(
-                                v.new_public,
+                            animated_switch(
+                                v.motion,
+                                6,
                                 Message::NewPlaylistPublicChanged(!v.new_public),
                                 pal,
                             ),
@@ -2362,7 +2444,11 @@ fn add_to_playlist_card<'a>(
     }
 
     if let Some(err) = v.error {
-        body = body.push(text(err).size(12).color(STATUS_ERR));
+        body = body.push(
+            text(err)
+                .size(12)
+                .color(STATUS_ERR.scale_alpha(pal.text_primary.a)),
+        );
     }
 
     let filter_lc = v.filter.trim().to_ascii_lowercase();
@@ -2370,7 +2456,7 @@ fn add_to_playlist_card<'a>(
         .playlists
         .iter()
         .filter(|p| {
-            p.numeric_id.is_some()
+            p.editable_id(v.user_id).is_some()
                 && (filter_lc.is_empty() || p.title.to_ascii_lowercase().contains(&filter_lc))
         })
         .collect();
@@ -2378,7 +2464,7 @@ fn add_to_playlist_card<'a>(
     let mut list = column![].spacing(3);
     if owned.is_empty() {
         list = list.push(
-            text(if v.playlists.is_empty() {
+            text(if filter_lc.is_empty() {
                 "No playlists yet. Click \"New\" above."
             } else {
                 "No playlists match your filter."
@@ -2389,20 +2475,31 @@ fn add_to_playlist_card<'a>(
     } else {
         for pl in owned {
             if let Some(pid) = pl.numeric_id {
-                let already_in = pl.track_ids.contains(&v.track_id);
+                let pending = v.pending.filter(|(id, _)| *id == pid);
+                let already_in =
+                    pending.map_or_else(|| pl.track_ids.contains(&v.track_id), |(_, remove)| !remove);
+                let label = if pending.is_some() {
+                    "Saving…".to_string()
+                } else if v.failed.contains(&pid) {
+                    "Unavailable".to_string()
+                } else if !pl.track_ids_complete {
+                    "Checking…".to_string()
+                } else {
+                    pl.track_count.to_string()
+                };
                 let status_badge: Element<'a, Message> = if already_in {
                     row![
-                        icons::check(13.0, STATUS_OK),
-                        text(format!("{}", pl.track_count))
+                        icons::check(13.0, STATUS_OK.scale_alpha(pal.text_primary.a)),
+                        text(label)
                             .size(11)
                             .font(FONT_MONO)
-                            .color(STATUS_OK),
+                            .color(STATUS_OK.scale_alpha(pal.text_primary.a)),
                     ]
                     .spacing(4)
                     .align_y(Alignment::Center)
                     .into()
                 } else {
-                    text(format!("{}", pl.track_count))
+                    text(label)
                         .size(11)
                         .font(FONT_MONO)
                         .color(pal.text_muted)
@@ -2429,10 +2526,12 @@ fn add_to_playlist_card<'a>(
                     )
                     .width(Length::Fill)
                     .padding([6, 8])
-                    .on_press(Message::ConfirmAddToPlaylist {
-                        playlist_id: pid,
-                        track_id: v.track_id,
-                    })
+                    .on_press_maybe((!v.busy && pl.track_ids_complete).then_some(
+                        Message::TogglePlaylistTrack {
+                            playlist_id: pid,
+                            track_id: v.track_id,
+                        },
+                    ))
                     .style(theme::ghost_button(pal, 8.0)),
                 );
             }
@@ -2458,11 +2557,12 @@ fn add_to_playlist_card<'a>(
 
 fn edit_profile_card<'a>(
     v: EditProfileModalView<'a>,
-    artwork: &'a ArtworkStore,
+    artwork: ArtworkView<'a>,
     pal: AppPalette,
 ) -> Element<'a, Message> {
     let avatar_preview: Element<'a, Message> = match v.avatar_preview {
         Some(handle) => Image::new(handle.clone())
+            .opacity(pal.text_primary.a)
             .width(Length::Fixed(64.0))
             .height(Length::Fixed(64.0))
             .content_fit(ContentFit::Cover)
@@ -2474,14 +2574,18 @@ fn edit_profile_card<'a>(
 
     let banner_preview: Element<'a, Message> = match v.banner_preview {
         Some(handle) => Image::new(handle.clone())
+            .opacity(pal.text_primary.a)
             .width(Length::Fixed(188.0))
             .height(Length::Fixed(64.0))
             .content_fit(ContentFit::Cover)
             .filter_method(FilterMethod::Linear)
             .border_radius(8.0)
             .into(),
-        None => match v.current_banner_url.and_then(|u| artwork.peek(u)) {
-            Some(handle) => Image::new(handle)
+        None => match v
+            .current_banner_url
+            .and_then(|u| artwork.image(u, pal.text_primary.a))
+        {
+            Some(handle) => handle
                 .width(Length::Fixed(188.0))
                 .height(Length::Fixed(64.0))
                 .content_fit(ContentFit::Cover)
@@ -2560,7 +2664,11 @@ fn edit_profile_card<'a>(
     });
 
     if let Some(err) = v.error {
-        body = body.push(text(err).size(12).color(STATUS_ERR));
+        body = body.push(
+            text(err)
+                .size(12)
+                .color(STATUS_ERR.scale_alpha(pal.text_primary.a)),
+        );
     }
 
     let footer = container(
@@ -2654,6 +2762,7 @@ pub fn view_toast<'a>(
     pal: AppPalette,
 ) -> Element<'a, Message> {
     let p = clamp01(enter_progress);
+    let pal = pal.faded(p);
     let icon_kind = toast_icon_kind(toast.is_drm, toast.is_error);
     let accent = match icon_kind {
         ToastIconKind::Lock => STATUS_WARN,
@@ -2670,12 +2779,7 @@ pub fn view_toast<'a>(
         text(&toast.message)
             .size(12.5)
             .font(FONT_UI_MEDIUM)
-            .color(Color::from_rgba(
-                pal.text_primary.r,
-                pal.text_primary.g,
-                pal.text_primary.b,
-                p,
-            )),
+            .color(pal.text_primary),
     ]
     .spacing(8)
     .align_y(Alignment::Center);
@@ -2699,7 +2803,7 @@ pub fn view_toast<'a>(
     }
 
     content = content.push(
-        button(icons::close(12.0, pal.text_secondary).opacity(p))
+        button(icons::close(12.0, pal.text_secondary))
             .padding(4)
             .on_press(Message::DismissToast)
             .style(theme::ghost_button(pal, 6.0)),
@@ -2707,15 +2811,7 @@ pub fn view_toast<'a>(
 
     container(content)
         .padding([9, 13])
-        .style(move |_| {
-            let mut s = theme::toast_surface(pal);
-            s.background = Some(
-                Color::from_rgba(pal.toast_bg.r, pal.toast_bg.g, pal.toast_bg.b, p).into(),
-            );
-            s.border.color.a *= p;
-            s.shadow.color.a *= p;
-            s
-        })
+        .style(move |_| theme::toast_surface(pal))
         .into()
 }
 

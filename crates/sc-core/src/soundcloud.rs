@@ -3,7 +3,7 @@
 
 use crate::error::{GetMeError, ScError, StreamUnavailableReason};
 use crate::settings::{
-    decoded_proxy_credentials, redact_credentials_in_text, redact_proxy_url, validate_proxy_url,
+    decoded_proxy_credentials, redact_credentials_in_text, validate_proxy_url,
     AppSettings,
 };
 use futures::{StreamExt, TryStreamExt};
@@ -179,11 +179,87 @@ impl Drop for InFlightGuard {
 
 const CLIENT_ID_REFRESH_COOLDOWN: Duration = Duration::from_secs(60);
 
+// Playlist PUT replaces the entire list. Unlike browse pagination, an edit must
+// reject even one missing ID, a failed page, or a mismatched track_count.
+#[derive(Default)]
+struct PlaylistIds {
+    ids: Vec<u64>,
+    expected: Option<u64>,
+}
+
+impl PlaylistIds {
+    fn append(&mut self, page: &serde_json::Value) -> Result<Option<String>, ScError> {
+        let incomplete = || ScError::Parse("incomplete playlist, please reload before editing".into());
+        if let Some(count) = page.get("track_count") {
+            let count = count.as_u64().ok_or_else(incomplete)?;
+            if self.expected.is_some_and(|expected| count != expected) {
+                return Err(incomplete());
+            }
+            self.expected = Some(count);
+        }
+        let expected = self.expected.ok_or_else(incomplete)?;
+        let tracks = page.get("tracks").unwrap_or(page);
+        let items = tracks
+            .as_array()
+            .or_else(|| tracks["collection"].as_array())
+            .ok_or_else(incomplete)?;
+        for item in items {
+            let item = item.get("track").unwrap_or(item);
+            let id = item
+                .get("id")
+                .unwrap_or(item)
+                .as_u64()
+                .filter(|id| *id > 0)
+                .ok_or_else(incomplete)?;
+            self.ids.push(id);
+        }
+        let count = self.ids.len() as u64;
+        let next = tracks
+            .get("next_href")
+            .filter(|v| !v.is_null())
+            .or_else(|| page.get("next_href"));
+        match next {
+            None | Some(serde_json::Value::Null) if count == expected => Ok(None),
+            Some(serde_json::Value::String(url)) if count < expected && !items.is_empty() => {
+                validate_api_v2_url(url).map(Some)
+            }
+            _ => Err(incomplete()),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum PlaylistChange {
+    Add,
+    RemoveAll,
+    RemoveAt(usize),
+}
+
+impl PlaylistChange {
+    fn apply(self, ids: &mut Vec<u64>, track_id: u64) -> Result<bool, ScError> {
+        let old_len = ids.len();
+        match self {
+            Self::Add if !ids.contains(&track_id) => ids.push(track_id),
+            Self::Add => {}
+            Self::RemoveAll => ids.retain(|id| *id != track_id),
+            Self::RemoveAt(index) => {
+                if ids.get(index) != Some(&track_id) {
+                    return Err(ScError::InvalidInput("playlist changed, reload and retry".into()));
+                }
+                ids.remove(index);
+            }
+        }
+        Ok(old_len != ids.len())
+    }
+}
+
 /// Thread-safe, proxy-aware SoundCloud API client.
 #[derive(Clone)]
 pub struct SoundCloudClient {
     settings: Arc<RwLock<AppSettings>>,
     settings_path: Option<PathBuf>,
+    cookie_save: Arc<tokio::sync::Mutex<()>>,
+    playlist_edit: Arc<tokio::sync::Mutex<()>>,
     client: Arc<tokio::sync::RwLock<reqwest::Client>>,
     cached_client_id: Arc<RwLock<Option<String>>>,
     last_client_id_refresh: Arc<std::sync::Mutex<Option<Instant>>>,
@@ -450,24 +526,19 @@ pub(crate) fn configure_http_proxy(
             let _ = target_url.set_scheme("socks5h");
         }
         let (user, pass) = decoded_proxy_credentials(&target_url);
-        let redacted = redact_proxy_url(target_url.as_str());
 
         let _ = target_url.set_username("");
         let _ = target_url.set_password(None);
         let clean_proxy_str = target_url.as_str().trim_end_matches('/');
 
-        let mut proxy = reqwest::Proxy::all(clean_proxy_str).map_err(|e| {
-            ScError::Network(format!(
-                "failed to configure proxy {redacted}: {}",
-                redact_credentials_in_text(&e.to_string())
-            ))
-        })?;
+        let mut proxy = reqwest::Proxy::all(clean_proxy_str)
+            .map_err(|_| ScError::InvalidInput("failed to configure proxy".to_string()))?;
         if !user.is_empty() || !pass.is_empty() {
             proxy = proxy.basic_auth(&user, &pass);
         }
 
         builder = builder.proxy(proxy);
-        tracing::info!(proxy = %redacted, "configured http client with proxy");
+        tracing::info!("configured http client with proxy");
     }
     Ok(builder)
 }
@@ -617,7 +688,7 @@ pub fn extract_datadome_set_cookie(headers: &reqwest::header::HeaderMap) -> Opti
             let trimmed = attr.trim();
             trimmed
                 .split_once('=')
-                .is_some_and(|(k, v)| k.trim().eq_ignore_ascii_case("max-age") && v.trim() == "0")
+                .is_some_and(|(k, v)| k.trim().eq_ignore_ascii_case("max-age") && v.trim().parse::<i64>().is_ok_and(|age| age <= 0))
         });
         if is_delete {
             continue;
@@ -1113,6 +1184,8 @@ impl SoundCloudClient {
         Self {
             settings,
             settings_path,
+            cookie_save: Arc::default(),
+            playlist_edit: Arc::default(),
             client: Arc::new(tokio::sync::RwLock::new(http_client)),
             cached_client_id: Arc::new(RwLock::new(cached_client_id)),
             last_client_id_refresh: Arc::new(std::sync::Mutex::new(None)),
@@ -1188,7 +1261,6 @@ impl SoundCloudClient {
         self.clear_all_caches();
         tracing::info!(
             proxy_enabled,
-            proxy = %redact_proxy_url(proxy_url),
             "rebuilt soundcloud http client"
         );
         Ok(())
@@ -1244,6 +1316,7 @@ impl SoundCloudClient {
 
     /// Clears the short-lived API response cache.
     pub fn invalidate_response_cache(&self) {
+        self.cache_epoch.fetch_add(1, Ordering::AcqRel);
         if let Ok(mut guard) = self.response_cache.write() {
             guard.clear();
         }
@@ -1297,7 +1370,8 @@ impl SoundCloudClient {
         if unchanged {
             return;
         }
-        let fresh_len = fresh.len();
+        // Serialize rotations so an older disk write cannot finish after a newer one.
+        let _save = self.cookie_save.lock().await;
         let snapshot = self.settings.write().ok().and_then(|mut guard| {
             if guard.datadome_cookie.as_deref() == Some(fresh.as_str()) {
                 return None;
@@ -1308,9 +1382,10 @@ impl SoundCloudClient {
         let Some(to_save) = snapshot else {
             return;
         };
-        tracing::info!(len = fresh_len, "captured rotated datadome cookie");
-        if let Some(path) = self.settings_path.clone() {
-            let _ = AppSettings::save_to_path_async(path, to_save).await;
+        if let Some(path) = self.settings_path.clone()
+            && AppSettings::save_to_path_async(path, to_save).await.is_err()
+        {
+            tracing::warn!("could not persist rotated SoundCloud cookie");
         }
     }
 
@@ -2582,47 +2657,116 @@ impl SoundCloudClient {
         Ok(liked)
     }
 
-    /// Adds a track to an existing playlist owned by the authenticated user.
+    /// Fetches the ordered track IDs, including unhydrated stubs and duplicates.
     ///
     /// # Errors
+    /// Fails if the authenticated response cannot account for every track.
+    pub async fn playlist_track_ids(
+        &self,
+        playlist_id: i64,
+        oauth_token: &str,
+    ) -> Result<Vec<u64>, ScError> {
+        if playlist_id <= 0 || oauth_token.trim().is_empty() {
+            return Err(ScError::InvalidInput("missing playlist or login".into()));
+        }
+        let path = format!("/playlists/{playlist_id}");
+        let mut url = format!("https://api-v2.soundcloud.com{path}");
+        let mut params: &[(&str, &str)] = &[("representation", "full")];
+        let mut list = PlaylistIds::default();
+        let mut seen = HashSet::new();
+        loop {
+            let resp = self
+                .execute_api_request(reqwest::Method::GET, &url, params, None, Some(oauth_token))
+                .await?;
+            let page = Self::read_json_checked(resp, "load_playlist_tracks").await?;
+            if page.get("id").is_some_and(|id| id.as_i64() != Some(playlist_id)) {
+                return Err(ScError::Parse("playlist id changed during edit".into()));
+            }
+            let Some(next) = list.append(&page)? else {
+                return Ok(list.ids);
+            };
+            let valid_path = url::Url::parse(&next).is_ok_and(|u| {
+                u.port().is_none() && (u.path() == path || u.path() == format!("{path}/tracks"))
+            });
+            if !valid_path || !seen.insert(next.clone()) || seen.len() > LIBRARY_MAX_PAGES {
+                return Err(ScError::Parse("invalid playlist pagination".into()));
+            }
+            url = next;
+            params = &[];
+        }
+    }
+
+    /// Adds a track once to an owned playlist.
     ///
-    /// Returns [`ScError`] if reading or updating the playlist fails.
+    /// # Errors
+    /// Returns an error on an incomplete read or rejected update.
     pub async fn add_track_to_playlist(
         &self,
         playlist_id: i64,
         track_id: i64,
         oauth_token: &str,
     ) -> Result<serde_json::Value, ScError> {
-        let url = format!("https://api-v2.soundcloud.com/playlists/{playlist_id}");
-        let resp = self
-            .execute_api_request(
-                reqwest::Method::GET,
-                &url,
-                &[("representation", "compact")],
-                None,
-                Some(oauth_token),
-            )
-            .await?;
-        let existing = Self::read_json_checked(resp, "load_playlist_for_add").await?;
+        self.edit_playlist(playlist_id, track_id, oauth_token, PlaylistChange::Add)
+            .await
+    }
 
-        let mut track_ids: Vec<i64> = Vec::new();
-        if let Some(arr) = existing.get("tracks").and_then(|t| t.as_array()) {
-            for item in arr {
-                if let Some(id) = item.get("id").and_then(|v| v.as_i64()).or_else(|| item.as_i64())
-                {
-                    track_ids.push(id);
-                }
-            }
-        }
-        if !track_ids.contains(&track_id) {
-            track_ids.push(track_id);
-        }
+    /// Clears membership by removing all occurrences of a track.
+    ///
+    /// # Errors
+    /// Returns an error on an incomplete read or rejected update.
+    pub async fn remove_track_from_playlist(
+        &self,
+        playlist_id: i64,
+        track_id: i64,
+        oauth_token: &str,
+    ) -> Result<serde_json::Value, ScError> {
+        self.edit_playlist(playlist_id, track_id, oauth_token, PlaylistChange::RemoveAll)
+            .await
+    }
 
-        let payload = serde_json::json!({ "playlist": { "tracks": track_ids } });
-        let put_resp = self
-            .execute_api_request(reqwest::Method::PUT, &url, &[], Some(payload), Some(oauth_token))
-            .await?;
-        let updated = Self::read_json_checked(put_resp, "add_track_to_playlist").await?;
+    /// Removes only the selected row, preserving any other copies.
+    ///
+    /// # Errors
+    /// Also fails if the selected index no longer contains the expected track.
+    pub async fn remove_playlist_row(
+        &self,
+        playlist_id: i64,
+        track_id: i64,
+        index: usize,
+        oauth_token: &str,
+    ) -> Result<serde_json::Value, ScError> {
+        self.edit_playlist(
+            playlist_id,
+            track_id,
+            oauth_token,
+            PlaylistChange::RemoveAt(index),
+        )
+        .await
+    }
+
+    async fn edit_playlist(
+        &self,
+        playlist_id: i64,
+        track_id: i64,
+        oauth_token: &str,
+        change: PlaylistChange,
+    ) -> Result<serde_json::Value, ScError> {
+        if track_id <= 0 {
+            return Err(ScError::InvalidInput("invalid track id".into()));
+        }
+        // Serialize read-modify-write pairs across clones of this client.
+        let _edit = self.playlist_edit.lock().await;
+        let mut ids = self.playlist_track_ids(playlist_id, oauth_token).await?;
+        let updated = if change.apply(&mut ids, track_id as u64)? {
+            let url = format!("https://api-v2.soundcloud.com/playlists/{playlist_id}");
+            let payload = serde_json::json!({ "playlist": { "tracks": ids } });
+            let resp = self
+                .execute_api_request(reqwest::Method::PUT, &url, &[], Some(payload), Some(oauth_token))
+                .await?;
+            Self::read_json_checked(resp, "edit_playlist").await?
+        } else {
+            serde_json::Value::Null
+        };
         self.invalidate_response_cache();
         Ok(updated)
     }
@@ -4157,6 +4301,61 @@ mod tests {
         assert!(priv_res.is_ok_and(|r| r.status() == reqwest::StatusCode::UNAUTHORIZED));
         assert_eq!(hits.load(Ordering::SeqCst), 3);
         srv.abort();
+    }
+
+    #[test]
+    fn remove_track_from_playlist_preserves_all_pages_and_duplicates() -> Result<(), ScError> {
+        let mut list = PlaylistIds::default();
+        let first = (1..=500)
+            .map(|id| serde_json::json!({"id": id}))
+            .collect::<Vec<_>>();
+        let next = "https://api-v2.soundcloud.com/playlists/42/tracks?offset=500";
+        assert_eq!(
+            list.append(&serde_json::json!({
+                "track_count": 504, "tracks": {"collection": first, "next_href": next}
+            }))?
+            .as_deref(),
+            Some(next)
+        );
+        assert_eq!(
+            list.append(&serde_json::json!({
+                "collection": [501, 2, 501, {"id": 502}], "next_href": null
+            }))?,
+            None
+        );
+        let mut ids = list.ids;
+        assert!(!PlaylistChange::RemoveAll.apply(&mut ids, 900)?);
+        assert!(PlaylistChange::RemoveAt(0).apply(&mut ids, 2).is_err());
+        assert!(PlaylistChange::RemoveAt(501).apply(&mut ids, 2)?);
+        assert_eq!(ids[1], 2);
+        assert!(PlaylistChange::RemoveAll.apply(&mut ids, 501)?);
+        assert_eq!(ids, (1..=500).chain([502]).collect::<Vec<_>>());
+        Ok(())
+    }
+
+    #[test]
+    fn incomplete_playlist_never_produces_a_replaceable_list() {
+        for page in [
+            serde_json::json!({"track_count": 3, "tracks": [1, 2]}),
+            serde_json::json!({"tracks": [1]}),
+            serde_json::json!({"track_count": 2, "tracks": [1, {}]}),
+            serde_json::json!({"track_count": 1, "tracks": [0]}),
+            serde_json::json!({"track_count": 1, "tracks": [1], "next_href": "https://example.org"}),
+        ] {
+            assert!(PlaylistIds::default().append(&page).is_err());
+        }
+    }
+
+    #[test]
+    fn rotated_cookie_respects_quoted_values_and_negative_max_age() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        for value in [r#"DataDome="sample=a"; HttpOnly"#, "datadome=deleted; Max-Age=-1"] {
+            headers.append(
+                reqwest::header::SET_COOKIE,
+                reqwest::header::HeaderValue::from_static(value),
+            );
+        }
+        assert_eq!(extract_datadome_set_cookie(&headers).as_deref(), Some("sample=a"));
     }
 
     #[test]

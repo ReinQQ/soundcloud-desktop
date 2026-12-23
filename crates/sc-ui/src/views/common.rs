@@ -1,13 +1,13 @@
 //! Shared artwork thumbnails, shelf cards, and unified `track_row` component.
 
 use crate::app::{Message, NavRoute};
-use crate::artwork::ArtworkStore;
+use crate::artwork::ArtworkView;
 use crate::canvas_widgets::{animated_heart_icon, bottom_fade_scrim, sliding_tab_backdrop};
 use crate::icons;
 use crate::models::{format_duration, truncate_ellipsis, ShelfItem, UiPlaylist, UiTrack};
 use crate::motion::MotionState;
 use crate::theme::{self, AppPalette, FONT_MONO, FONT_UI_MEDIUM, FONT_UI_SEMIBOLD};
-use iced::widget::image::{FilterMethod, Image};
+use iced::widget::image::FilterMethod;
 use iced::widget::{
     button, column, container, mouse_area, rich_text, row, scrollable, space, span, stack, text,
     tooltip,
@@ -59,24 +59,13 @@ pub fn responsive_card_grid<'a>(
 /// Renders a rounded square cover art thumbnail or subtle placeholder surface.
 #[must_use]
 pub fn artwork_box<'a>(
-    artwork: &'a ArtworkStore,
+    artwork: ArtworkView<'a>,
     url: Option<&str>,
     size: f32,
     radius: f32,
     pal: AppPalette,
 ) -> Element<'a, Message> {
-    if let Some(u) = url
-        && let Some(handle) = artwork.peek(u)
-    {
-        return Image::new(handle)
-            .width(Length::Fixed(size))
-            .height(Length::Fixed(size))
-            .content_fit(ContentFit::Cover)
-            .filter_method(FilterMethod::Linear)
-            .border_radius(radius)
-            .into();
-    }
-    container(icons::playlist(size * 0.34, pal.text_muted))
+    let placeholder = || container(icons::playlist(size * 0.34, pal.text_muted))
         .width(Length::Fixed(size))
         .height(Length::Fixed(size))
         .center_x(Length::Fixed(size))
@@ -88,8 +77,22 @@ pub fn artwork_box<'a>(
                 ..Default::default()
             },
             ..Default::default()
-        })
-        .into()
+        });
+    if let Some(u) = url
+        && let Some(handle) = artwork.image(u, pal.text_primary.a)
+    {
+        let image = handle
+            .width(Length::Fixed(size))
+            .height(Length::Fixed(size))
+            .content_fit(ContentFit::Cover)
+            .filter_method(FilterMethod::Linear)
+            .border_radius(radius);
+        if artwork.alpha(u) < 1.0 {
+            return stack![placeholder(), image].into();
+        }
+        return image.into();
+    }
+    placeholder().into()
 }
 
 /// Wraps a scrollable main-stage view with crisp clipping and a subtle non-interactive bottom
@@ -182,10 +185,10 @@ pub fn shelf_card<'a>(
     item: &'a ShelfItem,
     context_tracks: Vec<UiTrack>,
     index_in_context: usize,
-    artwork: &'a ArtworkStore,
+    artwork: ArtworkView<'a>,
     active_track_id: Option<u64>,
     is_playing: bool,
-    hover_alpha: f32,
+    motion: &MotionState,
     card_key: String,
     pal: AppPalette,
 ) -> Element<'a, Message> {
@@ -194,11 +197,12 @@ pub fn shelf_card<'a>(
         ShelfItem::Track(t) => active_track_id == Some(t.id),
         ShelfItem::Playlist(_) => false,
     };
-    let overlay_alpha = if is_active_track {
-        1.0
-    } else {
-        hover_alpha.clamp(0.0, 1.0)
+    let weight = match item {
+        ShelfItem::Track(t) => motion.track_weight(t.id, is_active_track),
+        ShelfItem::Playlist(_) => 0.0,
     };
+    let hover_alpha = motion.card_hover_alpha(&card_key);
+    let overlay_alpha = hover_alpha.max(weight);
 
     let cover_elem = artwork_box(artwork, item.artwork_url(), COVER, 10.0, pal);
 
@@ -210,16 +214,69 @@ pub fn shelf_card<'a>(
         ShelfItem::Playlist(pl) => Message::OpenPlaylist(pl.id_or_urn.clone()),
     };
 
-    let card_body: Element<'a, Message> = if overlay_alpha > 0.01 {
-        let overlay_msg = if is_active_track {
-            Message::TogglePlayPause
-        } else {
-            play_action.clone()
-        };
-        let alpha = overlay_alpha;
-        let icon_size = 16.0 + 4.0 * alpha;
-        let lift_top = (1.0 - alpha) * 4.0;
-        let overlay_icon = if is_active_track && is_playing {
+    let overlay_msg = if is_active_track {
+        Message::TogglePlayPause
+    } else {
+        play_action.clone()
+    };
+    let card_body = hover_cover(
+        cover_elem,
+        COVER,
+        overlay_alpha,
+        is_active_track && is_playing,
+        overlay_msg,
+    );
+    let title = text(truncate_ellipsis(item.title(), 16))
+        .size(11.5)
+        .font(FONT_UI_SEMIBOLD)
+        .color(pal.text_primary)
+        .wrapping(text::Wrapping::None)
+        .width(Length::Fixed(COVER));
+    let sub = text(truncate_ellipsis(item.subtitle(), 19))
+        .size(10.5)
+        .color(pal.text_secondary)
+        .wrapping(text::Wrapping::None)
+        .width(Length::Fixed(COVER));
+
+    let sheen = hover_alpha.clamp(0.0, 1.0);
+    let content = container(
+        column![card_body, title, sub]
+            .spacing(6)
+            .width(Length::Fixed(COVER)),
+    )
+    .width(Length::Fixed(COVER + 16.0))
+    .clip(true)
+    .padding(8)
+    .style(move |_| container::Style {
+        background: (sheen > 0.01).then_some(Color::from_rgba(1.0, 1.0, 1.0, 0.032 * sheen).into()),
+        border: Border {
+            color: Color::from_rgba(1.0, 1.0, 1.0, 0.06 * sheen),
+            width: if sheen > 0.01 { 1.0 } else { 0.0 },
+            radius: 10.0.into(),
+        },
+        text_color: Some(pal.text_primary),
+        ..Default::default()
+    });
+
+    mouse_area(content)
+        .on_press(play_action)
+        .on_enter(Message::CardHovered(Some(card_key.clone())))
+        .on_exit(Message::CardLeft(card_key))
+        .interaction(iced::mouse::Interaction::Pointer)
+        .into()
+}
+
+fn hover_cover<'a>(
+    cover_elem: Element<'a, Message>,
+    size: f32,
+    alpha: f32,
+    pause: bool,
+    overlay_msg: Message,
+) -> Element<'a, Message> {
+    if alpha > 0.001 {
+        let icon_size = 20.0;
+        let lift_top = (1.0 - alpha) * 8.0;
+        let overlay_icon = if pause {
             icons::pause(icon_size, Color::WHITE).opacity(alpha)
         } else {
             icons::play(icon_size, Color::WHITE).opacity(alpha)
@@ -269,16 +326,16 @@ pub fn shelf_card<'a>(
             }
         });
         let scrim = container(play_circle)
-            .width(Length::Fixed(COVER))
-            .height(Length::Fixed(COVER))
+            .width(Length::Fixed(size))
+            .height(Length::Fixed(size))
             .padding(Padding {
                 top: lift_top,
                 right: 0.0,
                 bottom: 0.0,
                 left: 0.0,
             })
-            .center_x(Length::Fixed(COVER))
-            .center_y(Length::Fixed(COVER))
+            .center_x(Length::Fixed(size))
+            .center_y(Length::Fixed(size))
             .style(move |_| container::Style {
                 background: Some(Color::from_rgba(0.0, 0.0, 0.0, 0.28 * alpha).into()),
                 border: Border {
@@ -290,59 +347,31 @@ pub fn shelf_card<'a>(
         stack![cover_elem, scrim].into()
     } else {
         cover_elem
-    };
+    }
 
-    let title = text(truncate_ellipsis(item.title(), 16))
-        .size(11.5)
-        .font(FONT_UI_SEMIBOLD)
-        .color(pal.text_primary)
-        .wrapping(text::Wrapping::None)
-        .width(Length::Fixed(COVER));
-    let sub = text(truncate_ellipsis(item.subtitle(), 19))
-        .size(10.5)
-        .color(pal.text_secondary)
-        .wrapping(text::Wrapping::None)
-        .width(Length::Fixed(COVER));
-
-    let sheen = hover_alpha.clamp(0.0, 1.0);
-    let content = container(
-        column![card_body, title, sub]
-            .spacing(6)
-            .width(Length::Fixed(COVER)),
-    )
-    .width(Length::Fixed(COVER + 16.0))
-    .clip(true)
-    .padding(8)
-    .style(move |_| container::Style {
-        background: (sheen > 0.01).then_some(Color::from_rgba(1.0, 1.0, 1.0, 0.032 * sheen).into()),
-        border: Border {
-            color: Color::from_rgba(1.0, 1.0, 1.0, 0.06 * sheen),
-            width: if sheen > 0.01 { 1.0 } else { 0.0 },
-            radius: 10.0.into(),
-        },
-        text_color: Some(pal.text_primary),
-        ..Default::default()
-    });
-
-    mouse_area(content)
-        .on_press(play_action)
-        .on_enter(Message::CardHovered(Some(card_key)))
-        .on_exit(Message::CardHovered(None))
-        .interaction(iced::mouse::Interaction::Pointer)
-        .into()
 }
 
 /// Renders a playlist card for grids and search results.
 #[must_use]
 pub fn playlist_card<'a>(
     pl: &'a UiPlaylist,
-    artwork: &'a ArtworkStore,
+    artwork: ArtworkView<'a>,
+    motion: &MotionState,
     pal: AppPalette,
 ) -> Element<'a, Message> {
     const COVER: f32 = 152.0;
+    let key = format!("playlist:{}", pl.id_or_urn);
+    let alpha = motion.card_hover_alpha(&key);
+    let open = Message::OpenPlaylist(pl.id_or_urn.clone());
     let body = container(
         column![
-            artwork_box(artwork, pl.artwork_url.as_deref(), COVER, 10.0, pal),
+            hover_cover(
+                artwork_box(artwork, pl.artwork_url.as_deref(), COVER, 10.0, pal),
+                COVER,
+                alpha,
+                false,
+                open.clone()
+            ),
             text(truncate_ellipsis(&pl.title, 15))
                 .size(11.5)
                 .font(FONT_UI_SEMIBOLD)
@@ -360,22 +389,21 @@ pub fn playlist_card<'a>(
     .width(Length::Fixed(COVER))
     .clip(true);
 
-    button(body)
+    mouse_area(container(body)
         .width(Length::Fixed(COVER + 16.0))
         .padding(8)
-        .on_press(Message::OpenPlaylist(pl.id_or_urn.clone()))
-        .style(move |_, status| {
-            let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
-            button::Style {
-                background: hovered.then_some(Color::from_rgba(1.0, 1.0, 1.0, 0.04).into()),
-                border: Border {
-                    radius: 10.0.into(),
-                    ..Default::default()
-                },
-                text_color: pal.text_primary,
-                ..Default::default()
-            }
-        })
+        .style(move |_| container::Style {
+            background: Some(Color::from_rgba(1.0, 1.0, 1.0, 0.04 * alpha).into()),
+            border: Border {
+                color: Color::WHITE.scale_alpha(0.07 * alpha),
+                width: 1.0, radius: 10.0.into(),
+            },
+            ..Default::default()
+        }))
+        .on_enter(Message::CardHovered(Some(key.clone())))
+        .on_exit(Message::CardLeft(key))
+        .on_press(open)
+        .interaction(iced::mouse::Interaction::Pointer)
         .into()
 }
 
@@ -412,7 +440,7 @@ pub fn track_row<'a>(
     track: &'a UiTrack,
     index: usize,
     context_tracks: &[UiTrack],
-    artwork: &'a ArtworkStore,
+    artwork: ArtworkView<'a>,
     liked_ids: &HashSet<u64>,
     unavailable: &HashMap<u64, StreamUnavailableReason>,
     active_track_id: Option<u64>,
@@ -422,13 +450,15 @@ pub fn track_row<'a>(
     pal: AppPalette,
 ) -> Element<'a, Message> {
     let is_active = active_track_id == Some(track.id);
+    let weight = motion.track_weight(track.id, is_active);
     let is_liked = liked_ids.contains(&track.id);
     let badge_label = unavailable.get(&track.id).and_then(|r| r.badge_label());
 
+    let ink = crate::motion::lerp_color(pal.text_secondary, pal.accent, weight);
     let play_icon = if is_active && is_playing {
-        icons::pause(14.0, pal.accent)
+        icons::pause(14.0, ink)
     } else {
-        icons::play(14.0, if is_active { pal.accent } else { pal.text_secondary })
+        icons::play(14.0, ink)
     };
 
     let play_msg = if is_active {
@@ -443,11 +473,7 @@ pub fn track_row<'a>(
     let title_text = truncate_ellipsis(&track.title, 46);
     let artist_text = truncate_ellipsis(&track.artist, 36);
 
-    let title_color = if is_active {
-        pal.accent_text
-    } else {
-        pal.text_primary
-    };
+    let title_color = crate::motion::lerp_color(pal.text_primary, pal.accent_text, weight);
     let styled_title = || {
         rich_text::<(), Message, iced::Theme, iced::Renderer>([
             span(title_text.clone())
@@ -529,16 +555,8 @@ pub fn track_row<'a>(
 
     // Lift right-side action icons and duration ink on the active accent-tinted row so they stay
     // crisp and legible across all Media Kit and Adaptive Cover Glow gradient presets.
-    let active_action_ink = if is_active {
-        Color::from_rgba(
-            pal.text_primary.r,
-            pal.text_primary.g,
-            pal.text_primary.b,
-            0.88,
-        )
-    } else {
-        pal.text_muted
-    };
+    let active_action_ink =
+        crate::motion::lerp_color(pal.text_muted, pal.text_primary.scale_alpha(0.88), weight);
 
     let (like_scale, like_ring) = motion.like_pop_state(track.id);
     let like_btn = button(animated_heart_icon(
@@ -596,11 +614,11 @@ pub fn track_row<'a>(
     .height(Length::Fixed(56.0))
     .center_y(Length::Fixed(56.0))
     .style(move |_| {
-        if is_active {
+        if weight > 0.0 {
             container::Style {
-                background: Some(pal.accent_soft.into()),
+                background: Some(pal.accent_soft.scale_alpha(weight).into()),
                 border: Border {
-                    color: pal.accent_gradient.soft_wash(0.24),
+                    color: pal.accent_gradient.soft_wash(0.24 * weight),
                     width: 1.0,
                     radius: 8.0.into(),
                 },

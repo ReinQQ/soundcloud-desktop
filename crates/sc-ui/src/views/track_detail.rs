@@ -2,13 +2,13 @@
 //! comment composer, and clickable `@ m:ss` comment timestamps.
 
 use crate::app::Message;
-use crate::artwork::ArtworkStore;
+use crate::artwork::ArtworkView;
 use crate::canvas_widgets::{
     ambient_glow_layer, animated_heart_icon, WaveformPin, WaveformScrubber,
 };
 use crate::icons;
 use crate::models::{format_count, format_duration, UiTrackDetail};
-use crate::motion::{waveform_reveal_scale, MotionState};
+use crate::motion::{MotionState};
 use crate::theme::{
     self, AppPalette, FONT_MONO, FONT_UI_BOLD, FONT_UI_MEDIUM, FONT_UI_SEMIBOLD, STATUS_ERR,
     STATUS_WARN,
@@ -43,8 +43,8 @@ pub fn view<'a>(
     comment_posting: bool,
     comment_error: Option<&'a str>,
     signed_in: bool,
-    artwork: &'a ArtworkStore,
-    glow: &ImageHandle,
+    artwork: ArtworkView<'a>,
+    glow: (&ImageHandle, Option<&ImageHandle>),
     motion: &MotionState,
     pal: AppPalette,
 ) -> Element<'a, Message> {
@@ -315,7 +315,9 @@ pub fn view<'a>(
                         .font(FONT_MONO)
                         .color(pal.text_muted),
                 ],
-                WaveformScrubber::new(waveform, progress, duration, pal, Message::SeekTrackDetail)
+                WaveformScrubber::new(waveform,
+                    if is_active_track { motion.visual_progress(progress) } else { progress },
+                    duration, pal, |position, dragged, hovered| Message::Scrub { position, detail: true, dragged, hovered })
                     .with_pins(pins)
                     .with_energy(
                         if is_active_track && is_playing {
@@ -326,7 +328,7 @@ pub fn view<'a>(
                         is_active_track && is_playing,
                     )
                     .with_motion(
-                        waveform_reveal_scale(motion.detail_waveform_reveal.value()),
+                        motion.detail_waveform_reveal.value(),
                         motion.detail_waveform_hover.value(),
                         motion.playhead_phase,
                         |hovered| Message::WaveformHoverChanged {
@@ -582,7 +584,11 @@ pub fn view<'a>(
     stage_scrollable(
         iced::widget::Stack::new()
             .push(body)
-            .push_under(ambient_glow_layer(glow))
+            .push_under(ambient_glow_layer(
+                glow,
+                motion.hero_glow.value(),
+                pal.text_primary.a,
+            ))
             .width(Length::Fill),
         pal,
     )

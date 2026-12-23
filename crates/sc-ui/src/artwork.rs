@@ -59,7 +59,33 @@ impl Default for ArtworkStore {
     }
 }
 
+/// Read-only cache and the current frame's first-decode transitions.
+#[derive(Clone, Copy)]
+pub struct ArtworkView<'a> {
+    store: &'a ArtworkStore,
+    motion: &'a crate::motion::MotionState,
+}
+
+impl ArtworkView<'_> {
+    /// Visibility of an image already present in the cache.
+    pub fn alpha(self, url: &str) -> f32 {
+        self.motion.artwork_alpha(url)
+    }
+
+    /// Share a URL's fade across all cover, avatar and banner instances.
+    pub fn image(self, url: &str, opacity: f32) -> Option<iced::widget::Image> {
+        self.store
+            .peek(url)
+            .map(|handle| iced::widget::Image::new(handle).opacity(opacity * self.alpha(url)))
+    }
+}
+
 impl ArtworkStore {
+    /// Borrows the cache and animation state without changing LRU order.
+    pub fn view<'a>(&'a self, motion: &'a crate::motion::MotionState) -> ArtworkView<'a> {
+        ArtworkView { store: self, motion }
+    }
+
     /// Creates an artwork store capped by both entry count and total decoded RGBA bytes.
     #[must_use]
     pub fn new(max_entries: usize, max_bytes: usize) -> Self {

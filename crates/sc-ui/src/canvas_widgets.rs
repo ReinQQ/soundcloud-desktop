@@ -131,8 +131,12 @@ pub fn build_canvas_ambient_glow_texture(
 
 /// Renders a precomputed full-window ambient glow backdrop layer behind the UI layout.
 #[must_use]
-pub fn canvas_ambient_glow_layer<'a, Message: 'a>(handle: &ImageHandle) -> Element<'a, Message> {
+pub fn canvas_ambient_glow_layer<'a, Message: 'a>(
+    handle: &ImageHandle,
+    alpha: f32,
+) -> Element<'a, Message> {
     Image::new(handle.clone())
+        .opacity(alpha)
         .width(Length::Fill)
         .height(Length::Fill)
         .content_fit(ContentFit::Fill)
@@ -142,13 +146,22 @@ pub fn canvas_ambient_glow_layer<'a, Message: 'a>(handle: &ImageHandle) -> Eleme
 
 /// Renders a precomputed dithered ambient glow texture stretching softly behind a hero region.
 #[must_use]
-pub fn ambient_glow_layer<'a, Message: 'a>(handle: &ImageHandle) -> Element<'a, Message> {
-    Image::new(handle.clone())
+pub fn ambient_glow_layer<'a, Message: 'a>(
+    (current, previous): (&ImageHandle, Option<&ImageHandle>),
+    alpha: f32,
+    visibility: f32,
+) -> Element<'a, Message> {
+    let image = |handle: &ImageHandle, opacity| Image::new(handle.clone())
         .width(Length::Fill)
         .height(Length::Fixed(228.0))
         .content_fit(ContentFit::Fill)
-        .filter_method(FilterMethod::Linear)
-        .into()
+        .opacity(opacity * visibility)
+        .filter_method(FilterMethod::Linear);
+    let mut glow = iced::widget::stack![image(current, alpha)];
+    if let Some(old) = previous {
+        glow = glow.push_under(image(old, 1.0 - alpha));
+    }
+    glow.into()
 }
 
 fn triangular_dither(x: u32, y: u32) -> f32 {
@@ -172,6 +185,7 @@ const fn hash_u32(mut v: u32) -> u32 {
 #[derive(Default)]
 pub struct ScrubberState {
     dragging: bool,
+    moved: bool,
     drag_ratio: f32,
     was_hovered: bool,
     last_hover_ratio: f32,
@@ -268,11 +282,11 @@ pub struct WaveformScrubber<'a, Message> {
     duration: Duration,
     visual_level: f32,
     is_playing: bool,
-    reveal_scale: f32,
+    reveal_progress: f32,
     hover_alpha: f32,
     playhead_phase: f32,
     palette: AppPalette,
-    on_seek: fn(Duration) -> Message,
+    on_seek: fn(Duration, bool, bool) -> Message,
     on_hover: Option<fn(bool) -> Message>,
 }
 
@@ -285,7 +299,7 @@ impl<'a, Message: Clone + 'a> WaveformScrubber<'a, Message> {
         progress: f32,
         duration: Duration,
         palette: AppPalette,
-        on_seek: fn(Duration) -> Message,
+        on_seek: fn(Duration, bool, bool) -> Message,
     ) -> Self {
         Self {
             peaks,
@@ -294,7 +308,7 @@ impl<'a, Message: Clone + 'a> WaveformScrubber<'a, Message> {
             duration,
             visual_level: 0.0,
             is_playing: false,
-            reveal_scale: 1.0,
+            reveal_progress: 1.0,
             hover_alpha: 0.0,
             playhead_phase: 0.0,
             palette,
@@ -315,18 +329,18 @@ impl<'a, Message: Clone + 'a> WaveformScrubber<'a, Message> {
         self
     }
 
-    /// Attaches motion curves (`reveal_scale`, `hover_alpha`, `playhead_phase`) and transition-only
+    /// Attaches motion curves (`reveal_progress`, `hover_alpha`, `playhead_phase`) and transition-only
     /// hover notification callback (`enter`/`exit` only, never per-pixel).
     #[must_use]
     pub fn with_motion(
         mut self,
-        reveal_scale: f32,
+        reveal_progress: f32,
         hover_alpha: f32,
         playhead_phase: f32,
         on_hover: fn(bool) -> Message,
     ) -> Self {
-        self.reveal_scale = if reveal_scale.is_finite() {
-            reveal_scale.clamp(0.12, 1.0)
+        self.reveal_progress = if reveal_progress.is_finite() {
+            reveal_progress.clamp(0.0, 1.0)
         } else {
             1.0
         };
@@ -391,12 +405,13 @@ impl<Message: Clone> canvas::Program<Message, Theme, Renderer> for WaveformScrub
                         hit_test_pin(&self.pins, self.duration, pos, bounds.width, bounds.height)
                 {
                     return Some(
-                        Action::publish((self.on_seek)(Duration::from_millis(hit_ts)))
+                        Action::publish((self.on_seek)(Duration::from_millis(hit_ts), false, true))
                             .and_capture(),
                     );
                 }
                 let ratio = (pos.x / bounds.width).clamp(0.0, 1.0);
                 state.dragging = true;
+                state.moved = false;
                 state.drag_ratio = ratio;
                 state.last_hover_ratio = ratio;
                 Some(Action::request_redraw().and_capture())
@@ -406,6 +421,7 @@ impl<Message: Clone> canvas::Program<Message, Theme, Renderer> for WaveformScrub
                     && let Some(pos) = cursor.position()
                 {
                     let r = ((pos.x - bounds.x) / bounds.width).clamp(0.0, 1.0);
+                    state.moved |= (r - state.drag_ratio).abs() * bounds.width > 0.1;
                     state.drag_ratio = r;
                     state.last_hover_ratio = r;
                     return Some(Action::request_redraw().and_capture());
@@ -443,7 +459,9 @@ impl<Message: Clone> canvas::Program<Message, Theme, Renderer> for WaveformScrub
                     let hovered = cursor.is_over(bounds);
                     state.was_hovered = hovered;
                     let target = self.duration.mul_f32(ratio);
-                    return Some(Action::publish((self.on_seek)(target)).and_capture());
+                    return Some(
+                        Action::publish((self.on_seek)(target, state.moved, hovered)).and_capture(),
+                    );
                 }
                 None
             }
@@ -485,7 +503,7 @@ impl<Message: Clone> canvas::Program<Message, Theme, Renderer> for WaveformScrub
         }
 
         let has_duration = is_seekable_duration(self.duration);
-        let active_ratio = if state.dragging {
+        let active_ratio = if state.dragging && state.moved {
             state.drag_ratio
         } else {
             self.progress
@@ -562,7 +580,9 @@ impl<Message: Clone> canvas::Program<Message, Theme, Renderer> for WaveformScrub
                 0.0
             };
             let boost = 1.0 + 0.22 * energy_mix * gauss;
-            let bar_h = (amp * boost * self.reveal_scale * usable_h).clamp(2.0, usable_h);
+            let reveal =
+                crate::motion::waveform_reveal_scale((self.reveal_progress - 0.22 * ratio) / 0.78);
+            let bar_h = (amp * boost * reveal * usable_h).clamp(2.0, usable_h);
             let x = x_offset + (i as f32 * pitch);
             let y = mid_y - bar_h * 0.5;
 
@@ -766,7 +786,7 @@ pub fn bottom_fade_scrim<'a, Message: 'a>(canvas_bg: Color, height: f32) -> Elem
             let mut frame = Frame::new(renderer, bounds.size());
             let grad = gradient::Linear::new(Point::new(0.0, 0.0), Point::new(0.0, bounds.height))
                 .add_stop(0.0, Color::from_rgba(self.color.r, self.color.g, self.color.b, 0.0))
-                .add_stop(1.0, Color::from_rgba(self.color.r, self.color.g, self.color.b, 0.92));
+                .add_stop(1.0, Color::from_rgba(self.color.r, self.color.g, self.color.b, 0.92 * self.color.a));
             let rect = Path::rectangle(Point::ORIGIN, bounds.size());
             frame.fill(&rect, grad);
             vec![frame.into_geometry()]
@@ -817,7 +837,7 @@ pub fn animated_heart_icon<'a, Message: 'a>(
             if let Some(p) = self.ring_progress {
                 let u = p.clamp(0.0, 1.0);
                 let radius = self.glyph_size * (0.45 + 0.42 * u);
-                let alpha = (1.0 - u) * 0.45;
+                let alpha = 0.32 * (std::f32::consts::PI * u).sin() * (1.0 - u);
                 if alpha > 0.01 {
                     let ring = Path::circle(Point::new(cx, cy), radius);
                     frame.stroke(
@@ -1080,7 +1100,8 @@ pub fn transport_play_disc<'a, Message: 'a>(
             let disc_r = self.disc_diameter * 0.5;
 
             let p = self.pulse.clamp(0.0, 1.0);
-            if p > 0.01 {
+            let pulse = (std::f32::consts::PI * p).sin().max(0.0);
+            if pulse > 0.01 {
                 let progress = 1.0 - p;
                 let r = disc_r + progress * 5.5;
                 let ring = Path::circle(Point::new(cx, cy), r);
@@ -1094,7 +1115,7 @@ pub fn transport_play_disc<'a, Message: 'a>(
                         self.accent_gradient.start.r,
                         self.accent_gradient.start.g,
                         self.accent_gradient.start.b,
-                        p * 0.62,
+                        pulse * 0.29,
                     ),
                 )
                 .add_stop(
@@ -1103,7 +1124,7 @@ pub fn transport_play_disc<'a, Message: 'a>(
                         self.accent_gradient.end.r,
                         self.accent_gradient.end.g,
                         self.accent_gradient.end.b,
-                        p * 0.62,
+                        pulse * 0.29,
                     ),
                 );
                 frame.stroke(
@@ -1123,7 +1144,7 @@ pub fn transport_play_disc<'a, Message: 'a>(
                 Color::from_rgb(0xf2 as f32 / 255.0, 0xf2 as f32 / 255.0, 0xf5 as f32 / 255.0)
             };
             // Subtle tactile spring recoil right after press without shifting layout bounds.
-            let visual_r = disc_r * (1.0 - p * 0.065);
+            let visual_r = disc_r * (1.0 - pulse * 0.025);
             let disc = Path::circle(Point::new(cx, cy), visual_r);
             frame.fill(&disc, disc_bg);
 
@@ -1704,7 +1725,62 @@ pub fn clipped_slide<'a, Message: 'a>(
     })
 }
 
-/// Exact capsule dimensions and symmetric thumb inset for [`pill_toggle`].
+/// Preserve layout, scroll state and drawing during an exit while excluding
+/// the entire subtree from events, focus traversal, hit testing and overlays.
+pub fn passive_when<'a, M: 'a>(content: Element<'a, M>, passive: bool) -> Element<'a, M> {
+    if !passive {
+        return content;
+    }
+    struct Passive<'a, M>(Element<'a, M>);
+    impl<M> Widget<M, Theme, Renderer> for Passive<'_, M> {
+        fn tag(&self) -> tree::Tag {
+            self.0.as_widget().tag()
+        }
+        fn state(&self) -> tree::State {
+            self.0.as_widget().state()
+        }
+        fn children(&self) -> Vec<widget::Tree> {
+            self.0.as_widget().children()
+        }
+        fn diff(&self, tree: &mut widget::Tree) {
+            self.0.as_widget().diff(tree);
+        }
+        fn size(&self) -> Size<Length> {
+            self.0.as_widget().size()
+        }
+        fn layout(
+            &mut self,
+            tree: &mut widget::Tree,
+            renderer: &Renderer,
+            limits: &layout::Limits,
+        ) -> layout::Node {
+            self.0.as_widget_mut().layout(tree, renderer, limits)
+        }
+        fn draw(
+            &self,
+            tree: &widget::Tree,
+            renderer: &mut Renderer,
+            theme: &Theme,
+            style: &adv_renderer::Style,
+            layout: Layout<'_>,
+            _: mouse::Cursor,
+            viewport: &Rectangle,
+        ) {
+            self.0.as_widget().draw(
+                tree,
+                renderer,
+                theme,
+                style,
+                layout,
+                mouse::Cursor::Unavailable,
+                viewport,
+            );
+        }
+    }
+    Element::new(Passive(content))
+}
+
+/// Exact capsule dimensions and symmetric thumb inset for [`pill_toggle_at`].
 pub const TOGGLE_W: f32 = 42.0;
 /// Capsule height (`22px`, radius `11px`).
 pub const TOGGLE_H: f32 = 22.0;
@@ -1714,7 +1790,7 @@ pub const TOGGLE_THUMB_D: f32 = 16.0;
 pub const TOGGLE_INSET: f32 = (TOGGLE_H - TOGGLE_THUMB_D) * 0.5;
 
 struct PillToggleProgram {
-    is_on: bool,
+    hover: Option<f32>,
     thumb_pos: f32,
     pal: AppPalette,
 }
@@ -1733,7 +1809,7 @@ impl<Message> canvas::Program<Message> for PillToggleProgram {
         let mut frame = Frame::new(renderer, bounds.size());
         let w = bounds.width;
         let h = bounds.height;
-        let hovered = cursor.is_over(bounds);
+        let hover = self.hover.unwrap_or_else(|| f32::from(cursor.is_over(bounds)));
         let t = self.thumb_pos.clamp(0.0, 1.0);
 
         // Inset by 0.5px so the 1px capsule border renders razor-sharp with zero clipping at 100/125/150% DPI.
@@ -1743,24 +1819,13 @@ impl<Message> canvas::Program<Message> for PillToggleProgram {
             ((h - 1.0) * 0.5).into(),
         );
 
-        let track = if hovered {
-            self.pal.switch_off_hover
-        } else {
-            self.pal.switch_off
-        };
+        let track = lerp_color(self.pal.switch_off, self.pal.switch_off_hover, hover);
         frame.fill(&pill, track);
 
         if t > 0.005 {
-            let mut s = if hovered {
-                lerp_color(self.pal.accent_gradient.start, Color::WHITE, 0.10)
-            } else {
-                self.pal.accent_gradient.start
-            };
-            let mut e = if hovered {
-                lerp_color(self.pal.accent_gradient.end, Color::WHITE, 0.10)
-            } else {
-                self.pal.accent_gradient.end
-            };
+            let white = Color::WHITE.scale_alpha(self.pal.text_primary.a);
+            let mut s = lerp_color(self.pal.accent_gradient.start, white, 0.10 * hover);
+            let mut e = lerp_color(self.pal.accent_gradient.end, white, 0.10 * hover);
             s.a *= t;
             e.a *= t;
             let grad = gradient::Linear::new(Point::new(0.0, 0.0), Point::new(w, h))
@@ -1771,7 +1836,7 @@ impl<Message> canvas::Program<Message> for PillToggleProgram {
 
         let border_col = lerp_color(
             self.pal.modal_border,
-            Color::from_rgba(1.0, 1.0, 1.0, 0.18),
+            Color::from_rgba(1.0, 1.0, 1.0, 0.18 * self.pal.text_primary.a),
             t,
         );
         frame.stroke(
@@ -1793,11 +1858,13 @@ impl<Message> canvas::Program<Message> for PillToggleProgram {
 
         // Subtle dark halo behind thumb keeps white circle crisp on bright gradients (Acid Lime / Neon Bloom).
         let halo = Path::circle(center, thumb_r + 0.6);
-        frame.fill(&halo, Color::from_rgba(0.0, 0.0, 0.0, 0.20));
+        frame.fill(
+            &halo,
+            Color::from_rgba(0.0, 0.0, 0.0, 0.20 * self.pal.text_primary.a),
+        );
 
         let thumb = Path::circle(center, thumb_r);
-        let _ = self.is_on;
-        frame.fill(&thumb, Color::WHITE);
+        frame.fill(&thumb, Color::WHITE.scale_alpha(self.pal.text_primary.a));
 
         vec![frame.into_geometry()]
     }
@@ -1816,28 +1883,16 @@ impl<Message> canvas::Program<Message> for PillToggleProgram {
     }
 }
 
-/// Renders a crisp, pixel-symmetric 4x MSAA `42x22px` capsule toggle switch filled with the
-/// active 2-color [`AccentGradient`] when ON and clean dark surface when OFF.
-#[must_use]
-pub fn pill_toggle<'a, Message: Clone + 'a>(
-    is_on: bool,
-    on_press: Message,
-    pal: AppPalette,
-) -> Element<'a, Message> {
-    pill_toggle_at(is_on, if is_on { 1.0 } else { 0.0 }, on_press, pal)
-}
-
-/// Renders [`pill_toggle`] with an explicit eased `thumb_pos` (`0.0` = OFF, `1.0` = ON).
-#[must_use]
+/// Canvas capsule with a fixed MSAA footprint and independently animated position and fill.
 pub fn pill_toggle_at<'a, Message: Clone + 'a>(
-    is_on: bool,
+    hover: Option<f32>,
     thumb_pos: f32,
     on_press: Message,
     pal: AppPalette,
 ) -> Element<'a, Message> {
     iced::widget::button(
         Canvas::new(PillToggleProgram {
-            is_on,
+            hover,
             thumb_pos: if thumb_pos.is_finite() { thumb_pos } else { 0.0 },
             pal,
         })

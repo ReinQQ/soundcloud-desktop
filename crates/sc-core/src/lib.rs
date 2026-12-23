@@ -4,6 +4,7 @@ pub mod cache;
 pub mod cleanup;
 pub mod discord_rpc;
 pub mod error;
+mod github;
 pub mod settings;
 pub mod soundcloud;
 pub mod updater;
@@ -17,7 +18,7 @@ pub use settings::{
     default_config_dir, default_local_data_dir, default_settings_path, default_themes_dir,
     decoded_proxy_credentials, is_valid_proxy_scheme, normalize_datadome_cookie,
     normalize_oauth_token, preserve_server_managed_fields, redact_credentials_in_text,
-    redact_proxy_url, validate_proxy_url, AccentPreset, AppSettings, EqPreset, SnowMode,
+    redact_proxy_url, validate_proxy_url, AccentPreset, AppSettings, EqPreset, SnowMode, AnimationFps, RenderBackend,
     ThemeMode, VisualizerMode, DISCORD_APP_ID,
 };
 pub use soundcloud::{

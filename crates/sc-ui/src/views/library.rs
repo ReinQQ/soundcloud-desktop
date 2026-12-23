@@ -1,7 +1,7 @@
 //! Library (`Liked Tracks` & `Playlists`), Feed, and Playlist Detail views.
 
 use crate::app::{LibraryTab, Message};
-use crate::artwork::ArtworkStore;
+use crate::artwork::ArtworkView;
 use crate::canvas_widgets::ambient_glow_layer;
 use crate::icons;
 use crate::models::{format_duration, UiPlaylist, UiTrack};
@@ -12,7 +12,7 @@ use crate::views::common::{
     stage_scrollable, track_row, GRID_GAP, PLAYLIST_CARD_WIDTH,
 };
 use iced::widget::image::Handle as ImageHandle;
-use iced::widget::{button, column, container, row, space, text};
+use iced::widget::{button, column, container, row, space, text, tooltip};
 use iced::{Alignment, Element, Length};
 use sc_core::StreamUnavailableReason;
 use std::collections::{HashMap, HashSet};
@@ -28,7 +28,7 @@ pub fn view_library<'a>(
     playlists: &'a [UiPlaylist],
     loading: bool,
     error: Option<&'a str>,
-    artwork: &'a ArtworkStore,
+    artwork: ArtworkView<'a>,
     liked_ids: &HashSet<u64>,
     unavailable: &HashMap<u64, StreamUnavailableReason>,
     active_track_id: Option<u64>,
@@ -89,7 +89,7 @@ pub fn view_library<'a>(
     });
 
     if loading && likes.is_empty() && playlists.is_empty() {
-        body = body.push(text("Loading library...").size(13).color(pal.text_secondary));
+        body = body.push(skeleton_rows(pal));
     } else if let Some(err) = error
         && likes.is_empty()
         && playlists.is_empty()
@@ -143,7 +143,7 @@ pub fn view_library<'a>(
                 } else {
                     let cards: Vec<Element<'a, Message>> = playlists
                         .iter()
-                        .map(|pl| playlist_card(pl, artwork, pal))
+                        .map(|pl| playlist_card(pl, artwork, motion, pal))
                         .collect();
                     body = body.push(responsive_card_grid(
                         cards,
@@ -169,7 +169,7 @@ pub fn view_feed<'a>(
     loading: bool,
     loading_more: bool,
     error: Option<&'a str>,
-    artwork: &'a ArtworkStore,
+    artwork: ArtworkView<'a>,
     liked_ids: &HashSet<u64>,
     unavailable: &HashMap<u64, StreamUnavailableReason>,
     active_track_id: Option<u64>,
@@ -236,7 +236,7 @@ pub fn view_feed<'a>(
     }
 
     if loading && tracks.is_empty() {
-        body = body.push(text("Loading stream feed...").size(13).color(pal.text_secondary));
+        body = body.push(skeleton_rows(pal));
     } else if tracks.is_empty() && error.is_none() {
         body = body.push(
             text("No recent items in your stream feed.")
@@ -289,11 +289,13 @@ pub fn view_feed<'a>(
 #[must_use]
 pub fn view_playlist_detail<'a>(
     playlist: Option<&'a UiPlaylist>,
+    user_id: Option<u64>,
+    editing: bool,
     tracks: &'a [UiTrack],
     loading: bool,
     error: Option<&'a str>,
-    artwork: &'a ArtworkStore,
-    glow: &ImageHandle,
+    artwork: ArtworkView<'a>,
+    glow: (&ImageHandle, Option<&ImageHandle>),
     liked_ids: &HashSet<u64>,
     unavailable: &HashMap<u64, StreamUnavailableReason>,
     active_track_id: Option<u64>,
@@ -355,44 +357,8 @@ pub fn view_playlist_detail<'a>(
         .spacing(22)
         .align_y(Alignment::Center);
 
-        let mut rows_skel = column![].spacing(8).width(Length::Fill);
-        for idx in 0..5 {
-            let title_w = 180.0 + ((idx * 37) % 140) as f32;
-            let artist_w = 100.0 + ((idx * 23) % 80) as f32;
-            rows_skel = rows_skel.push(
-                container(
-                    row![
-                        container(space::horizontal().width(Length::Fixed(24.0)))
-                            .height(Length::Fixed(12.0))
-                            .style(move |_| theme::skeleton_box(pal, 4.0)),
-                        container(space::horizontal().width(Length::Fixed(40.0)))
-                            .width(Length::Fixed(40.0))
-                            .height(Length::Fixed(40.0))
-                            .style(move |_| theme::skeleton_box(pal, 6.0)),
-                        column![
-                            container(space::horizontal().width(Length::Fixed(title_w)))
-                                .height(Length::Fixed(13.0))
-                                .style(move |_| theme::skeleton_box(pal, 4.0)),
-                            container(space::horizontal().width(Length::Fixed(artist_w)))
-                                .height(Length::Fixed(10.0))
-                                .style(move |_| theme::skeleton_box(pal, 4.0)),
-                        ]
-                        .spacing(6),
-                        space::horizontal(),
-                        container(space::horizontal().width(Length::Fixed(42.0)))
-                            .height(Length::Fixed(12.0))
-                            .style(move |_| theme::skeleton_box(pal, 4.0)),
-                    ]
-                    .spacing(12)
-                    .align_y(Alignment::Center),
-                )
-                .width(Length::Fill)
-                .padding([8, 12]),
-            );
-        }
-
         body = body.push(header_skel);
-        body = body.push(rows_skel);
+        body = body.push(skeleton_rows(pal));
     } else if let Some(err) = error
         && playlist.is_none()
     {
@@ -466,12 +432,16 @@ pub fn view_playlist_detail<'a>(
                     owner_elem,
                     text(format!(
                         "  ·  {} tracks  ·  {}",
-                        tracks.len(),
+                        pl.track_count,
                         format_duration(Duration::from_millis(total_ms))
                     ))
                     .size(12)
                     .font(FONT_MONO)
-                    .color(pal.text_secondary),
+                    .color(crate::motion::lerp_color(
+                        pal.text_secondary,
+                        pal.accent_text,
+                        motion.count_weight()
+                    )),
                 ]
                 .align_y(Alignment::Center),
                 space::vertical().height(Length::Fixed(8.0)),
@@ -487,7 +457,7 @@ pub fn view_playlist_detail<'a>(
 
         let mut list = column![].spacing(2);
         for (idx, tr) in tracks.iter().enumerate() {
-            list = list.push(track_row(
+            let track = track_row(
                 tr,
                 idx,
                 tracks,
@@ -499,7 +469,26 @@ pub fn view_playlist_detail<'a>(
                 active_is_alt,
                 motion,
                 pal,
-            ));
+            );
+            if let Some(playlist_id) = pl.editable_id(user_id) {
+                let remove = tooltip(
+                    button(icons::trash(15.0, pal.text_secondary))
+                        .padding(6)
+                        .on_press_maybe((!editing).then_some(Message::RemovePlaylistRow {
+                            playlist_id,
+                            track_id: tr.id,
+                            index: idx,
+                        }))
+                        .style(theme::ghost_button(pal, 6.0)),
+                    container(text("Remove from playlist").size(11.5).color(pal.text_primary))
+                        .padding([5, 9])
+                        .style(move |_| theme::tooltip_surface(pal)),
+                    tooltip::Position::Top,
+                );
+                list = list.push(row![track, remove].spacing(4).align_y(Alignment::Center));
+            } else {
+                list = list.push(track);
+            }
         }
         body = body.push(list);
     }
@@ -507,8 +496,51 @@ pub fn view_playlist_detail<'a>(
     stage_scrollable(
         iced::widget::Stack::new()
             .push(body)
-            .push_under(ambient_glow_layer(glow))
+            .push_under(ambient_glow_layer(
+                glow,
+                motion.hero_glow.value(),
+                pal.text_primary.a,
+            ))
             .width(Length::Fill),
         pal,
     )
+}
+
+fn skeleton_rows<'a>(pal: AppPalette) -> Element<'a, Message> {
+    let mut rows_skel = column![].spacing(8).width(Length::Fill);
+    for idx in 0..5 {
+        let title_w = 180.0 + ((idx * 37) % 140) as f32;
+        let artist_w = 100.0 + ((idx * 23) % 80) as f32;
+        rows_skel = rows_skel.push(
+            container(
+                row![
+                    container(space::horizontal().width(Length::Fixed(24.0)))
+                        .height(Length::Fixed(12.0))
+                        .style(move |_| theme::skeleton_box(pal, 4.0)),
+                    container(space::horizontal().width(Length::Fixed(40.0)))
+                        .width(Length::Fixed(40.0))
+                        .height(Length::Fixed(40.0))
+                        .style(move |_| theme::skeleton_box(pal, 6.0)),
+                    column![
+                        container(space::horizontal().width(Length::Fixed(title_w)))
+                            .height(Length::Fixed(13.0))
+                            .style(move |_| theme::skeleton_box(pal, 4.0)),
+                        container(space::horizontal().width(Length::Fixed(artist_w)))
+                            .height(Length::Fixed(10.0))
+                            .style(move |_| theme::skeleton_box(pal, 4.0)),
+                    ]
+                    .spacing(6),
+                    space::horizontal(),
+                    container(space::horizontal().width(Length::Fixed(42.0)))
+                        .height(Length::Fixed(12.0))
+                        .style(move |_| theme::skeleton_box(pal, 4.0)),
+                ]
+                .spacing(12)
+                .align_y(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .padding([8, 12]),
+        );
+    }
+    rows_skel.into()
 }

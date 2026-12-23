@@ -1,6 +1,7 @@
 //! Modular view builders for `sc-ui`.
 
 pub mod common;
+mod device_picker;
 pub mod home;
 pub mod library;
 pub mod mini_player;

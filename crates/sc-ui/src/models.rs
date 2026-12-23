@@ -78,8 +78,19 @@ pub struct UiPlaylist {
     pub track_count: usize,
     /// Known track IDs embedded in the playlist response (used for membership badges).
     pub track_ids: Vec<u64>,
+    /// False for compact responses with missing or partial membership.
+    pub track_ids_complete: bool,
     /// High-res artwork URL if available.
     pub artwork_url: Option<String>,
+}
+
+impl UiPlaylist {
+    /// Only ordinary numeric playlists owned by the current account are editable.
+    pub fn editable_id(&self, user: Option<u64>) -> Option<i64> {
+        self.numeric_id.filter(|id| {
+            user.is_some() && self.owner_id == user && self.id_or_urn.parse::<i64>() == Ok(*id)
+        })
+    }
 }
 
 /// Track comment rendered in `TrackDetailView` and pinned on the interactive waveform.
@@ -351,7 +362,10 @@ pub fn parse_track(val: &Value) -> Option<UiTrack> {
 #[must_use]
 pub fn parse_playlist(val: &Value) -> Option<UiPlaylist> {
     let obj = val.get("playlist").filter(|v| v.is_object()).unwrap_or(val);
-    let numeric_id = obj.get("id").and_then(Value::as_i64).filter(|&n| n > 0);
+    let numeric_id = obj
+        .get("id")
+        .and_then(Value::as_i64)
+        .filter(|&n| n > 0 && obj["kind"] != "system-playlist");
     let id_or_urn = obj
         .get("urn")
         .and_then(Value::as_str)
@@ -393,9 +407,9 @@ pub fn parse_playlist(val: &Value) -> Option<UiPlaylist> {
     let track_count = obj
         .get("track_count")
         .and_then(Value::as_u64)
-        .map(|n| n as usize)
-        .or_else(|| (!track_ids.is_empty()).then_some(track_ids.len()))
-        .unwrap_or(0);
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or(0)
+        .max(track_ids.len());
     let artwork_url = non_empty_artwork(obj, "artwork_url")
         .or_else(|| non_empty_artwork(obj, "computed_artwork_url"))
         .or_else(|| non_empty_artwork(obj, "calculated_artwork_url"))
@@ -418,6 +432,8 @@ pub fn parse_playlist(val: &Value) -> Option<UiPlaylist> {
         owner,
         owner_id,
         track_count,
+        track_ids_complete: obj["track_count"].as_u64() == Some(track_ids.len() as u64)
+            && track_ids.iter().all(|id| *id != 0),
         track_ids,
         artwork_url,
     })
@@ -462,6 +478,15 @@ pub fn parse_user_profile(val: &Value) -> Option<UserProfile> {
     })
 }
 
+fn parse_discover_track(item: &Value) -> Option<UiTrack> {
+    parse_track(item).filter(|t| {
+        t.id != 0
+            && !(t.title.trim().eq_ignore_ascii_case("Untitled")
+                && (t.artist.trim().is_empty() || t.artist.trim().eq_ignore_ascii_case("SoundCloud"))
+                && t.artwork_url.is_none())
+    })
+}
+
 /// Parses SoundCloud `mixed-selections` (or fallback track search) into discover shelves.
 #[must_use]
 pub fn parse_discover_shelves(val: &Value) -> Vec<DiscoverShelf> {
@@ -498,7 +523,7 @@ pub fn parse_discover_shelves(val: &Value) -> Vec<DiscoverShelf> {
                     {
                         items.push(ShelfItem::Playlist(pl));
                     }
-                } else if let Some(track) = parse_track(item)
+                } else if let Some(track) = parse_discover_track(item)
                     && seen_tracks.insert(track.id)
                 {
                     items.push(ShelfItem::Track(track));
@@ -507,7 +532,7 @@ pub fn parse_discover_shelves(val: &Value) -> Vec<DiscoverShelf> {
             if !items.is_empty() {
                 shelves.push(DiscoverShelf { title, items });
             }
-        } else if let Some(track) = parse_track(entry)
+        } else if let Some(track) = parse_discover_track(entry)
             && !loose_tracks.iter().any(|it| matches!(it, ShelfItem::Track(t) if t.id == track.id))
         {
             loose_tracks.push(ShelfItem::Track(track));
@@ -1207,6 +1232,34 @@ mod tests {
     }
 
     #[test]
+    fn discover_filters_placeholder_stubs_but_keeps_real_untitled_tracks() {
+        let shelves = parse_discover_shelves(&serde_json::json!({"collection": [
+            {"title":"Recently Played","items":{"collection":[
+                {"id": 1}, {"track":{"id":2,"title":"Untitled"}},
+                {"id":3,"title":"Untitled","user":{"username":"Artist"}}
+            ]}},
+            {"id":4}
+        ]}));
+        assert_eq!(shelves.len(), 1);
+        assert!(matches!(shelves[0].items.as_slice(), [ShelfItem::Track(t)] if t.id == 3));
+    }
+
+    #[test]
+    fn membership_requires_owner_and_complete_track_ids() -> Result<(), &'static str> {
+        let mut pl = parse_playlist(&serde_json::json!({
+            "id":1, "user_id":9, "track_count":3, "tracks":[{"id":2}]
+        }))
+        .ok_or("missing playlist")?;
+        assert!(!pl.track_ids_complete);
+        assert_eq!(pl.editable_id(Some(9)), Some(1));
+        assert_eq!(pl.editable_id(Some(8)), None);
+        assert_eq!(pl.editable_id(None), None);
+        pl.id_or_urn = "soundcloud:system-playlists:123".into();
+        assert_eq!(pl.editable_id(Some(9)), None);
+        Ok(())
+    }
+
+    #[test]
     fn parse_discover_handles_shelves_and_fallback_tracks() {
         let json = serde_json::json!({
             "collection": [{
@@ -1325,6 +1378,7 @@ mod tests {
                     owner_id: Some(1),
                     track_count: 0,
                     track_ids: Vec::new(),
+                    track_ids_complete: false,
                     artwork_url: Some("https://i1.sndcdn.com/avatars-abc-t500x500.jpg".to_string()),
                 }),
                 ShelfItem::Playlist(UiPlaylist {
@@ -1335,6 +1389,7 @@ mod tests {
                     owner_id: Some(1),
                     track_count: 5,
                     track_ids: Vec::new(),
+                    track_ids_complete: false,
                     artwork_url: Some("https://i1.sndcdn.com/artworks-keep-t500x500.jpg".to_string()),
                 }),
             ],
@@ -1348,6 +1403,7 @@ mod tests {
                 owner_id: Some(1),
                 track_count: 81,
                 track_ids: Vec::new(),
+                track_ids_complete: false,
                 artwork_url: Some("https://i1.sndcdn.com/artworks-real-t500x500.jpg".to_string()),
             },
             UiPlaylist {
@@ -1358,6 +1414,7 @@ mod tests {
                 owner_id: Some(1),
                 track_count: 5,
                 track_ids: Vec::new(),
+                track_ids_complete: false,
                 artwork_url: Some("https://i1.sndcdn.com/avatars-worse-t500x500.jpg".to_string()),
             },
         ];

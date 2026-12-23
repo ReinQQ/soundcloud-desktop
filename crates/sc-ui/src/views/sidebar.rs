@@ -164,7 +164,15 @@ pub fn view<'a>(
     .spacing(0)
     .width(Length::Fill);
 
+    let (old_y, old_alpha) = motion.outgoing_pill.unwrap_or_default();
     let top_stack = container(stack![
+        gliding_pill_backdrop(
+            old_y,
+            NAV_ROW_H,
+            old_alpha * (1.0 - motion.sidebar_tint.value()),
+            pill_color,
+            7.0,
+        ),
         gliding_pill_backdrop(
             motion.sidebar_top_y.value(),
             NAV_ROW_H,
